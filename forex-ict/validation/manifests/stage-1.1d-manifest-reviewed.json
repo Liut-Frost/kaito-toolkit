@@ -217,7 +217,7 @@
                      "deletion_policy":  "MANUAL_REVIEW_AND_DELETION_AFTER_RETENTION_PERIOD",
                      "integrity_algorithm":  "SHA-256",
                      "filename_convention":  "YYYYMMDDTHHMMSSZ_\u003ccategory\u003e_\u003csequence\u003e.json",
-                     "access_policy":  "LOCAL_PROJECT_OWNER_ONLY",
+                     "access_policy":  "PROJECT_OWNER_SYSTEM_AND_LOCAL_ADMINISTRATORS",
                      "git_tracking":  "EXCLUDED_BY_validation/.gitignore"
                  },
     "stop_conditions":  [

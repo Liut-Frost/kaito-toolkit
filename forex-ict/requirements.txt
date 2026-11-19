@@ -1,0 +1,3 @@
+# Requires Python >=3.10 (PEP 604 unions and zoneinfo are used by Stage 1).
+pandas>=2.0.0
+MetaTrader5>=5.0.45; platform_system == "Windows"

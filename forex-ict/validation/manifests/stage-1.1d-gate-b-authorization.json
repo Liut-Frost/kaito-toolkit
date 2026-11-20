@@ -1,0 +1,141 @@
+﻿{
+    "document":  "Kaito Toolkit Stage 1.1D Gate B Authorization",
+    "version":  "0.1-design-draft",
+    "status":  "NOT_AUTHORIZED",
+    "created_date":  "2026-11-20",
+    "authorization":  {
+                          "gate_a":  "FROZEN",
+                          "gate_b":  "NOT_AUTHORIZED",
+                          "gate_c":  "NOT_AUTHORIZED",
+                          "gate_d":  "NOT_AUTHORIZED",
+                          "mt5_connection_permitted":  false,
+                          "terminal_initialization_permitted":  false,
+                          "terminal_metadata_inspection_permitted":  false,
+                          "historical_data_retrieval_permitted":  false,
+                          "tick_retrieval_permitted":  false,
+                          "trading_permitted":  false,
+                          "order_operations_permitted":  false,
+                          "terminal_configuration_changes_permitted":  false,
+                          "market_watch_changes_permitted":  false
+                      },
+    "scope":  {
+                  "gate":  "B",
+                  "purpose":  "Metadata-only inspection of a designated Exness MT5 demo terminal after separate explicit user authorization",
+                  "execution_mode":  "SINGLE_USE",
+                  "maximum_authorization_lifetime_minutes":  30,
+                  "expires_after_first_execution_attempt":  true,
+                  "automatic_retry_permitted":  false
+              },
+    "required_authorization_inputs":  {
+                                          "terminal_executable_path":  "MUST_BE_SUPPLIED_AND_VERIFIED_AT_AUTHORIZATION",
+                                          "terminal_executable_sha256":  "MUST_BE_SUPPLIED_AND_VERIFIED_AT_AUTHORIZATION",
+                                          "expected_demo_server":  "MUST_BE_SUPPLIED_AND_VERIFIED_AT_AUTHORIZATION",
+                                          "expected_portable_data_path":  "MUST_BE_SUPPLIED_AND_VERIFIED_AT_AUTHORIZATION",
+                                          "expected_terminal_process_identity":  "CAPTURE_AFTER_SUCCESSFUL_INITIALIZATION_ONLY"
+                                      },
+    "terminal_controls":  {
+                              "portable_argument_required":  true,
+                              "portable_value":  true,
+                              "expected_data_path_match_required":  true,
+                              "ordinary_terminal_must_not_be_running":  true,
+                              "dedicated_demo_only_portable_terminal_required":  true,
+                              "initialize_may_launch_designated_terminal":  true,
+                              "launch_prevention_guaranteed":  false,
+                              "process_must_remain_alive_after_shutdown":  true,
+                              "script_may_terminate_terminal_process":  false,
+                              "automatic_login_or_account_switching_permitted":  false,
+                              "maximum_terminal64_processes_before_initialization":  0,
+                              "zero_terminal_process_before_initialization_permitted":  true,
+                              "existing_process_identity_must_match_if_present":  false,
+                              "exactly_one_matching_terminal64_process_required_after_initialization":  true,
+                              "post_initialization_process_identity_fields":  [
+                                                                                  "process_id",
+                                                                                  "process_start_time",
+                                                                                  "executable_path"
+                                                                              ],
+                              "same_post_initialization_process_required_after_shutdown":  true,
+                              "pre_initialization_process_race_acknowledged":  true,
+                              "exactly_one_terminal64_process_total_after_initialization":  true,
+                              "post_initialization_executable_path_and_hash_match_required":  true,
+                              "process_identity_capture_required":  true,
+                              "missing_multiple_ambiguous_or_mismatched_process_must_fail":  true,
+                              "process_capture_failure_must_fail":  true,
+                              "shutdown_required_after_any_successful_initialization":  true,
+                              "post_shutdown_identity_must_match_captured_snapshot":  true,
+                              "missing_snapshot_makes_result_inconclusive":  true
+                          },
+    "api_call_budget":  {
+                            "initialize":  1,
+                            "version":  1,
+                            "terminal_info":  1,
+                            "account_info":  1,
+                            "symbol_info":  3,
+                            "last_error":  "AT_MOST_ONCE_PER_EXECUTION_ATTEMPT_SHARED_ACROSS_VALIDATION_AND_CLEANUP_FAILURES",
+                            "shutdown":  "EXACTLY_ONCE_AFTER_SUCCESSFUL_INITIALIZATION_ON_EVERY_EXIT_PATH",
+                            "automatic_retries":  0,
+                            "symbol_info_stop_on_first_failure":  true,
+                            "shutdown_retry_permitted":  false,
+                            "shutdown_required_on_every_post_initialization_exit_path":  true,
+                            "cleanup_mechanism":  "TRY_FINALLY",
+                            "shutdown_failure_must_be_recorded":  true,
+                            "shutdown_failure_retry_permitted":  false,
+                            "original_validation_exception_must_be_preserved":  true,
+                            "cleanup_failure_must_be_recorded_separately":  true,
+                            "post_shutdown_failure_may_trigger_another_shutdown":  false
+                        },
+    "account_controls":  {
+                             "demo_environment_required":  true,
+                             "expected_server_match_required":  true,
+                             "account_check_before_symbol_inspection":  true,
+                             "login_identifier_storage":  "BOOLEAN_ONLY",
+                             "balance_equity_margin_profit_credit_storage":  false
+                         },
+    "symbol_controls":  {
+                            "exact_symbols_only":  [
+                                                       "EURUSDm",
+                                                       "GBPUSDm",
+                                                       "DXYm"
+                                                   ],
+                            "symbol_aliasing_permitted":  false,
+                            "symbol_select_permitted":  false,
+                            "symbols_get_permitted":  false,
+                            "all_symbols_must_already_be_in_market_watch":  true,
+                            "stop_on_first_missing_or_failed_symbol":  true,
+                            "dxy_identity_must_match_official_exness_specification":  true,
+                            "visible_must_be_true":  true,
+                            "select_must_be_true":  true,
+                            "automatic_market_watch_correction_permitted":  false
+                        },
+    "evidence_controls":  {
+                              "format":  "JSON",
+                              "directory":  "validation/evidence",
+                              "integrity":  "SHA-256",
+                              "raw_local_paths_permitted":  false,
+                              "path_match_results_permitted":  true,
+                              "path_hashes_permitted":  true,
+                              "credentials_permitted":  false,
+                              "account_financial_values_permitted":  false,
+                              "retention_days":  90,
+                              "access_policy":  "PROJECT_OWNER_SYSTEM_AND_LOCAL_ADMINISTRATORS",
+                              "git_tracking":  false
+                          },
+    "approval_record":  {
+                            "approved_by_user":  false,
+                            "approval_timestamp_utc":  null,
+                            "approval_scope":  null,
+                            "execution_attempted":  false
+                        },
+    "explicit_boundary":  "This design draft is not execution authorization. Gate A remains frozen. No MT5 initialization, connection, metadata inspection, historical retrieval, tick retrieval, trading, or terminal configuration change is authorized by this document.",
+    "authorization_consumption":  {
+                                      "unique_authorization_id_required":  true,
+                                      "marker_directory":  "validation/evidence/authorization-consumption",
+                                      "protected_directory_acl_verification_required":  true,
+                                      "atomic_exclusive_create_required":  true,
+                                      "marker_must_exist_before_first_mt5_api_call":  true,
+                                      "existing_marker_must_stop_execution":  true,
+                                      "consumed_after_crash_or_failure":  true,
+                                      "marker_deletion_reset_or_reuse_permitted":  false,
+                                      "marker_must_contain_only_minimum_identifying_data":  true,
+                                      "credentials_or_sensitive_account_data_permitted":  false
+                                  }
+}

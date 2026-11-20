@@ -1,0 +1,37 @@
+{
+    "project":  "Kaito Toolkit",
+    "stage":  "1.1D",
+    "gate":  "B",
+    "status":  "FROZEN",
+    "approved_by_user":  true,
+    "approval_timestamp_utc":  "2026-11-20T08:41:00Z",
+    "approval_scope":  "GATE_B_DESIGN_FREEZE_ONLY",
+    "implementation_approval_recorded_separately":  true,
+    "execution_authorized":  false,
+    "gate_c_authorized":  false,
+    "gate_d_authorized":  false,
+    "mt5_connection_permitted":  false,
+    "historical_data_retrieval_permitted":  false,
+    "artifacts":  [
+                      {
+                          "path":  "validation/STAGE_1_1D_GATE_B_DESIGN.md",
+                          "sha256":  "870025D385082C5A94424C34B55C47738A8B9689353B45A98B3E1CB6A2516838"
+                      },
+                      {
+                          "path":  "validation/GATE_B_API_ALLOWLIST.md",
+                          "sha256":  "E37BB6413853BC3A7DC79D6BF029DD7817F443361F17E5ECC2A8AADCAD4A0A72"
+                      },
+                      {
+                          "path":  "validation/GATE_B_SYNTHETIC_TEST_SPEC.md",
+                          "sha256":  "8AF344BB265215C0C0D08710AF34C36540806950F109D91F9033711186E2A6F5"
+                      },
+                      {
+                          "path":  "validation/GATE_B_ENUM_REFERENCE.md",
+                          "sha256":  "17E48E342A1EDC72C2500176D17DC73988B60FFB92FE7A3C765134BB99605A14"
+                      },
+                      {
+                          "path":  "validation/manifests/stage-1.1d-gate-b-authorization.json",
+                          "sha256":  "7FCD3EEE2C59A841DD1DCF9055FF2AE77E8D7C89F059A539356E5D65664FACA4"
+                      }
+                  ]
+}

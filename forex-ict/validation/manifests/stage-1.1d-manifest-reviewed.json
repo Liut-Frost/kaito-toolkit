@@ -1,10 +1,10 @@
-﻿{
+{
     "document":  "Kaito Toolkit Stage 1.1D Validation Manifest",
     "version":  "0.5-reviewed",
-    "status":  "REVIEWED_NOT_AUTHORIZED",
+    "status":  "GATE_A_FROZEN_REVIEWED",
     "created_date":  "2026-11-19",
     "authorization":  {
-                          "gate_a":  "DESIGN_IN_PROGRESS",
+                          "gate_a":  "FROZEN",
                           "gate_b":  "NOT_AUTHORIZED",
                           "gate_c":  "NOT_AUTHORIZED",
                           "gate_d":  "NOT_AUTHORIZED",
@@ -232,6 +232,14 @@
                             "Trading or order activity detected",
                             "Evidence that requires changing frozen Stage 1.1C rules"
                         ],
+    "gate_a_freeze_approval":  {
+        "approved_by_user":  true,
+        "approval_timestamp_utc":  "2026-11-20T06:48:23Z",
+        "approval_scope":  "GATE_A_DESIGN_AND_PREPARATION_FREEZE_ONLY",
+        "gate_b_authorized":  false,
+        "gate_c_authorized":  false,
+        "gate_d_authorized":  false
+    },
     "final_execution_approval":  {
                                      "approved_by_user":  false,
                                      "approval_timestamp_utc":  null

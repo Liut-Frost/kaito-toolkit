@@ -32,7 +32,7 @@ class TFAnalysis:
     structure_state: Optional[ict.StructureState]
     dealing_range: Optional[ict.DealingRange]
     bias: Optional[Direction]
-    pd_array: Optional[ict.FVG]
+    pd_array: Optional[ict.HTFPDArray]
     note: str = ""
 
 
@@ -47,30 +47,94 @@ class SignalResult:
     sweep_time: Optional[pd.Timestamp] = None
 
 
-def analyze_timeframe(df: pd.DataFrame) -> TFAnalysis:
-    swings = ict.detect_swings(df)
-    fvgs = ict.detect_fvgs(df)
-    ict.mark_filled_fvgs(fvgs, df)
-    legs = ict.detect_displacement_legs(df, swings, fvgs)
-    dealing_range = ict.build_dealing_range(legs)
-    structure_state = ict.analyze_market_structure(df, swings, fvgs)
+def select_relevant_htf_array(
+    provider: ict.HTFPDArrayProvider,
+    timeframe: str,
+    dealing_range: Optional[ict.DealingRange],
+    bias: Direction,
+    decision_time: Optional[pd.Timestamp] = None,
+    require_rejection: bool = False,
+) -> Optional[ict.HTFPDArray]:
+    if dealing_range is None:
+        return None
+    candidates = []
+    for array in provider.strategy_pois(bias, decision_time):
+        if array.timeframe != timeframe:
+            continue
+        if require_rejection and (
+            not array.has_rejected
+            or array.rejection_confirmed_time is None
+            or (decision_time is not None and array.rejection_confirmed_time > decision_time)
+        ):
+            continue
+        center = (array.top + array.bottom) / 2
+        if not (dealing_range.low <= center <= dealing_range.high):
+            continue
+        in_premium = center > dealing_range.midpoint
+        if bias == "bearish" and not in_premium:
+            continue
+        if bias == "bullish" and in_premium:
+            continue
+        candidates.append(array)
+    if not candidates:
+        return None
+    return max(candidates, key=lambda a: (
+        a.formed_time.value if a.formed_time is not None else -1,
+        a.formed_index, a.source_id,
+    ))
 
-    # Bias now comes from validated External structure (Domain 1) rather
-    # than the legacy displacement-leg heuristic. Falls back to the old
-    # heuristic only when structure hasn't confirmed an external trend yet
-    # (e.g. too little history for an MSS) -- this should get rarer as more
-    # domains land and preconditions tighten what counts as "confirmed."
-    bias = None
-    pd_array = None
-    if structure_state.external_trend:
-        bias = structure_state.external_trend
-    elif legs:
-        bias = legs[-1].direction
-    if dealing_range and bias:
-        pd_array = ict.relevant_pd_array(dealing_range, fvgs, bias)
+
+
+def _analyze_structure_and_range(
+    df: pd.DataFrame,
+    fvgs: list[ict.FVG],
+    provider: ict.HTFPDArrayProvider,
+    swings: Optional[list[ict.Swing]] = None,
+    sweeps: tuple[ict.LiquiditySweep, ...] | list[ict.LiquiditySweep] = (),
+    decision_index: Optional[int] = None,
+):
+    """Run one timeframe's causal structure-first, dealing-range-second pipeline."""
+    if df.empty:
+        raise ValueError("Cannot analyze an empty timeframe")
+    cutoff = len(df) - 1 if decision_index is None else int(decision_index)
+    if cutoff < 0 or cutoff >= len(df):
+        raise ValueError("decision_index is outside the timeframe dataframe")
+    active_swings = ict.detect_swings(df, fvgs) if swings is None else swings
+    structure_state = ict.analyze_market_structure(
+        df, active_swings, fvgs, htf_pd_provider=provider, sweeps=sweeps
+    )
+    legs = ict.detect_displacement_legs(df, active_swings, fvgs)
+    dealing_range = ict.build_dealing_range(
+        legs, external_trend=structure_state.external_trend,
+        decision_index=cutoff,
+    )
+    return active_swings, structure_state, legs, dealing_range
+
+def analyze_timeframe(df: pd.DataFrame, timeframe: str = "unknown") -> TFAnalysis:
+    fvgs = ict.detect_fvgs(df)
+    swings = ict.detect_swings(df, fvgs)
+    ict.mark_filled_fvgs(fvgs, df)
+    pd_provider = ict.build_htf_pd_array_provider({timeframe: (df, fvgs)})
+
+    # Shared timeframe-local contract: structure first, range second.
+    swings, structure_state, legs, dealing_range = _analyze_structure_and_range(
+        df, fvgs, pd_provider, swings=swings
+    )
+    decision_index = len(df) - 1
+
+    # Cold start stays unclassified: displacement direction cannot manufacture
+    # an external trend when structure has not established one.
+    bias = structure_state.external_trend
+    pd_array = (
+        select_relevant_htf_array(
+            pd_provider, timeframe, dealing_range, bias,
+            decision_time=df.index[-1],
+        )
+        if dealing_range and bias else None
+    )
 
     return TFAnalysis(
-        timeframe="", structure_state=structure_state,
+        timeframe=timeframe, structure_state=structure_state,
         dealing_range=dealing_range, bias=bias, pd_array=pd_array,
     )
 
@@ -115,50 +179,89 @@ def fractal_descend(
         trail.append(f"Session filter: active inside {kz_name} killzone ({latest_m15_time})")
 
     # --- 4H: zone identification ---
-    h4_swings = ict.detect_swings(h4_df)
     h4_fvgs = ict.detect_fvgs(h4_df)
+    h4_swings = ict.detect_swings(h4_df, h4_fvgs)
     ict.mark_filled_fvgs(h4_fvgs, h4_df)
-    h4_legs = ict.detect_displacement_legs(h4_df, h4_swings, h4_fvgs)
-    h4_range = ict.build_dealing_range(h4_legs)
+    daily_fvgs = ict.detect_fvgs(daily_df)
+    ict.mark_filled_fvgs(daily_fvgs, daily_df)
+    htf_pd_provider = ict.build_htf_pd_array_provider({
+        "daily": (daily_df, daily_fvgs),
+        "4h": (h4_df, h4_fvgs),
+    })
+    h4_swings, h4_structure_state, h4_legs, h4_range = (
+        _analyze_structure_and_range(
+            h4_df, h4_fvgs, htf_pd_provider, swings=h4_swings
+        )
+    )
 
     if not h4_range:
         trail.append("4H: no qualifying dealing range found -- no setup")
         return SignalResult(symbol, False, None, trail)
 
-    h4_pd_array = ict.relevant_pd_array(h4_range, h4_fvgs, daily_bias)
+    h4_pd_array = select_relevant_htf_array(
+        htf_pd_provider, "4h", h4_range, daily_bias,
+        decision_time=h4_df.index[-1], require_rejection=True,
+    )
     if not h4_pd_array:
-        trail.append("4H: no relevant PD array on the correct side of the range -- no setup")
+        trail.append("4H: no valid, causally confirmed rejected HTF PD array in the active range -- no setup")
         return SignalResult(symbol, False, None, trail)
 
-    trail.append(f"4H: relevant {h4_pd_array.direction} FVG identified as zone "
-                 f"[{h4_pd_array.bottom:.5f} - {h4_pd_array.top:.5f}]")
-
-    # has price tapped the 4H PD array?
-    zone_touch_idx = None
-    for i in range(h4_pd_array.end_index, len(h4_df)):
-        lo, hi = h4_df["low"].iloc[i], h4_df["high"].iloc[i]
-        if lo <= h4_pd_array.top and hi >= h4_pd_array.bottom:
-            zone_touch_idx = i
-            break
-
-    if zone_touch_idx is None:
-        trail.append("4H: price has not yet tapped the PD array -- no setup yet")
+    trail.append(
+        f"4H: rejected {h4_pd_array.array_type} identified as zone "
+        f"[{h4_pd_array.bottom:.5f} - {h4_pd_array.top:.5f}]"
+    )
+    zone_touch_idx = h4_pd_array.interaction_index
+    if zone_touch_idx is None or h4_pd_array.rejection_confirmed_index is None:
+        trail.append("4H: HTF interaction/rejection is not confirmed -- no setup yet")
         return SignalResult(symbol, False, None, trail)
 
-    trail.append(f"4H: price tapped the PD array at {h4_df.index[zone_touch_idx]}")
+    trail.append(
+        f"4H: PD-array interaction at {h4_df.index[zone_touch_idx]} "
+        f"rejection confirmed at {h4_pd_array.rejection_confirmed_time}"
+    )
 
     # --- drop to M15: sweep -> SMT -> displacement -> CISD-driven OB ---
-    m15_swings = ict.detect_swings(m15_df)
+    m15_fvgs = ict.detect_fvgs(m15_df)
+    m15_swings = ict.detect_swings(m15_df, m15_fvgs)
     sweep_direction: Direction = "bearish" if daily_bias == "bearish" else "bullish"
 
     range_extreme = h4_range.low if daily_bias == "bullish" else h4_range.high
+    range_confirmation_index = None
+    formed_by = getattr(h4_range, "formed_by", None)
+    if formed_by is not None:
+        h4_range_confirmation_time = (
+            h4_df.index[formed_by.confirmed_index] + pd.Timedelta(hours=4)
+        )
+        mapped_index = int(m15_df.index.searchsorted(
+            h4_range_confirmation_time, side="left"
+        ))
+        if mapped_index < len(m15_df):
+            range_confirmation_index = mapped_index
     level = ict.find_nearest_liquidity_level(
-        m15_df, m15_swings, len(m15_df) - 1, sweep_direction, range_extreme
+        m15_df, m15_swings, len(m15_df) - 1, sweep_direction, range_extreme,
+        range_confirmed_index=range_confirmation_index,
+    )
+    if level is None:
+        trail.append("M15: no confirmed eligible liquidity pool -- no setup")
+        return SignalResult(symbol, False, None, trail)
+
+    sweep = ict.detect_liquidity_sweep(
+        m15_df, level, sweep_direction, decision_index=len(m15_df) - 1
     )
 
-    sweep = ict.detect_liquidity_sweep(m15_df, level, sweep_direction, start_index=0)
+    # Feed confirmed typed sweep evidence into structure before constructing
+    # the M15 range. Empty collection preserves backwards-compatible behavior.
+    m15_sweeps = [sweep] if sweep is not None else []
+    m15_swings, m15_structure_state, m15_legs, _m15_dealing_range = (
+        _analyze_structure_and_range(
+            m15_df, m15_fvgs, htf_pd_provider,
+            swings=m15_swings, sweeps=m15_sweeps,
+        )
+    )
+
     if not sweep:
-        trail.append(f"M15: no liquidity sweep detected yet at level {level:.5f} -- no setup yet")
+        level_price = level.price if isinstance(level, ict.LiquidityPool) else float(level)
+        trail.append(f"M15: no liquidity sweep detected yet at level {level_price:.5f} -- no setup yet")
         return SignalResult(symbol, False, None, trail)
 
     trail.append(f"M15: liquidity sweep confirmed at {sweep.time} (level {sweep.level_swept:.5f})")
@@ -168,11 +271,11 @@ def fractal_descend(
     dxy_swings = ict.detect_swings(dxy_h4_df)
 
     smt_vs_pair: SMTResult = check_smt_divergence(
-        symbol, m15_df, m15_swings, sweep.index, sweep_direction,
+        symbol, m15_df, m15_swings, m15_df.index[sweep.confirmed_index], sweep_direction,
         other_symbol, other_h4_df, other_swings, is_dxy=False,
     )
     smt_vs_dxy: SMTResult = check_smt_divergence(
-        symbol, m15_df, m15_swings, sweep.index, sweep_direction,
+        symbol, m15_df, m15_swings, m15_df.index[sweep.confirmed_index], sweep_direction,
         "DXY", dxy_h4_df, dxy_swings, is_dxy=True,
     )
     trail.append(f"SMT vs {other_symbol}: {smt_vs_pair.detail}")
@@ -183,7 +286,6 @@ def fractal_descend(
         return SignalResult(symbol, False, None, trail)
 
     # --- M15: detect CISD events & Order Blocks after the sweep ---
-    m15_fvgs = ict.detect_fvgs(m15_df)
     ict.mark_filled_fvgs(m15_fvgs, m15_df)
 
     # Slice post-sweep for CISD detection
@@ -199,7 +301,10 @@ def fractal_descend(
         return SignalResult(symbol, False, None, trail)
 
     # Identify order blocks from CISD flips (Domain 2 spec), including trap liquidity checks
-    obs = ict.identify_order_blocks_from_cisd(m15_df, post_sweep_events, m15_fvgs, swings=m15_swings)
+    obs = ict.identify_order_blocks_from_cisd(
+        m15_df, post_sweep_events, m15_fvgs, swings=m15_swings,
+        decision_index=len(m15_df) - 1,
+    )
 
     # Filter for OBs that align with daily bias and are currently valid
     qualifying_obs = [
@@ -219,10 +324,15 @@ def fractal_descend(
     # Pick the most recent qualifying Order Block
     order_block = qualifying_obs[-1]
 
-    # --- Domain 4: Validate OB against HTF context ---
-    htf_valid = ict.validate_ob_htf_context(order_block, h4_fvgs, h4_range)
+    # --- Domain 4: HTF OB validation uses the unified typed provider only ---
+    htf_valid = htf_pd_provider.supports_order_block(
+        order_block, decision_time=m15_df.index[-1]
+    )
     if not htf_valid:
-        trail.append(f"Domain 4 HTF context check: OB failed HTF alignment filter -- skipping setup")
+        trail.append(
+            "Domain 4 HTF context check: no same-direction, historically interacted "
+            "and rejection-confirmed typed HTF array -- skipping setup"
+        )
         return SignalResult(symbol, False, None, trail, order_block)
 
     trail.append(f"M15: CISD-confirmed {order_block.direction.upper()} Order Block at {order_block.time} "
@@ -267,9 +377,9 @@ def run_model(symbol: str, other_symbol: str, dataset: dict, min_rr: float = 3.0
     """
     dataset structure: dataset[symbol_label]["monthly"/"weekly"/"daily"/"h4"/"m15"] = df
     """
-    monthly = analyze_timeframe(dataset[symbol]["monthly"])
-    weekly = analyze_timeframe(dataset[symbol]["weekly"])
-    daily = analyze_timeframe(dataset[symbol]["daily"])
+    monthly = analyze_timeframe(dataset[symbol]["monthly"], "monthly")
+    weekly = analyze_timeframe(dataset[symbol]["weekly"], "weekly")
+    daily = analyze_timeframe(dataset[symbol]["daily"], "daily")
 
     if not daily.bias:
         return SignalResult(symbol, False, None, ["Daily: no clear bias established -- no setup"])

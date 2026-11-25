@@ -16,9 +16,18 @@ in the strategy conversation:
 import pandas as pd
 import numpy as np
 from dataclasses import dataclass, field
-from typing import Optional, Literal
+from typing import Optional, Literal, Sequence
+from enum import Enum
 
 Direction = Literal["bullish", "bearish"]
+
+
+class DisplacementStatus(str, Enum):
+    """Strong-displacement qualification state; thresholds remain unapproved."""
+
+    QUALIFIED = "QUALIFIED"
+    NOT_QUALIFIED = "NOT_QUALIFIED"
+    UNAVAILABLE_PENDING = "UNAVAILABLE_PENDING"
 
 
 # ---------------------------------------------------------------------------
@@ -27,10 +36,40 @@ Direction = Literal["bullish", "bearish"]
 
 @dataclass
 class Swing:
-    index: int
-    time: pd.Timestamp
+    pivot_index: int
+    pivot_time: pd.Timestamp
+    confirmed_index: int
+    confirmed_time: pd.Timestamp
     price: float
     kind: Literal["high", "low"]
+    tier: Literal["STH", "STL"]
+    confirmed_ith_index: Optional[int] = None
+    confirmed_itl_index: Optional[int] = None
+    confirmed_lth_index: Optional[int] = None
+    confirmed_ltl_index: Optional[int] = None
+    qualification_source: Literal["three_bar", "geometric", "FVG_REBALANCE"] = "three_bar"
+
+    _TIER_FIELDS = frozenset({
+        "confirmed_ith_index", "confirmed_itl_index",
+        "confirmed_lth_index", "confirmed_ltl_index",
+    })
+
+    def __setattr__(self, name, value):
+        if name in self._TIER_FIELDS and name in self.__dict__:
+            previous = self.__dict__[name]
+            if previous is not None:
+                raise AttributeError(f"{name} is write-once (already {previous!r})")
+        object.__setattr__(self, name, value)
+
+    @property
+    def index(self) -> int:
+        """Read-only compatibility alias; canonical field is pivot_index."""
+        return self.pivot_index
+
+    @property
+    def time(self) -> pd.Timestamp:
+        """Read-only compatibility alias; canonical field is pivot_time."""
+        return self.pivot_time
 
 
 @dataclass
@@ -41,6 +80,24 @@ class FVG:
     bottom: float
     direction: Direction   # bullish FVG = gap up, bearish FVG = gap down
     filled: bool = False
+    rebalance_consumed: bool = False
+
+    def __setattr__(self, name, value):
+        if name == "rebalance_consumed":
+            if not isinstance(value, bool):
+                raise TypeError("rebalance_consumed must be bool")
+            previous = self.__dict__.get(name, False)
+            if previous:
+                raise AttributeError("rebalance_consumed is write-once and cannot be reassigned")
+        object.__setattr__(self, name, value)
+
+    @property
+    def high(self) -> float:
+        return self.top
+
+    @property
+    def low(self) -> float:
+        return self.bottom
 
 
 @dataclass
@@ -50,8 +107,20 @@ class DisplacementLeg:
     direction: Direction
     origin_swing: Swing
     extreme_price: float
+    confirmed_index: int
+    start_pivot_index: int
+    end_pivot_index: int
+    start_price: float
+    end_price: float
+    displacement_status: DisplacementStatus = DisplacementStatus.UNAVAILABLE_PENDING
+    displacement_reason: str = "Numerical displacement contract is pending"
     fvgs: list = field(default_factory=list)
     order_block: Optional["OrderBlock"] = None
+
+    @property
+    def magnitude(self) -> float:
+        """Absolute price distance between the leg's structural endpoints."""
+        return abs(self.end_price - self.start_price)
 
 
 @dataclass
@@ -83,6 +152,16 @@ class OrderBlock:
     pending_confirmation: bool = False     # rapid run with no FVG/iFVG -- awaiting Domain 4/5, not confirmed invalid
     cisd_event: Optional["CISDEvent"] = None  # backref, needed for the alternate entry rule (CISD candle's open)
     alt_entry_price: Optional[float] = None   # rapid+no-FVG path: limit entry at the CONFIRMING candle's open
+
+    @property
+    def candle_index(self) -> int:
+        """Canonical OB candle anchor."""
+        return self.index
+
+    @property
+    def confirmed_index(self) -> int:
+        """CISD confirmation index at which this OB became knowable."""
+        return self.cisd_event.index if self.cisd_event is not None else self.index
 
     @property
     def mean_threshold(self) -> float:
@@ -141,103 +220,436 @@ class DealingRange:
 
 
 @dataclass
+class LiquidityPool:
+    id: str
+    price: float
+    kind: Literal["high", "low"]
+    confirmed_index: int
+    is_consumed: bool = False
+
+
+@dataclass
 class LiquiditySweep:
-    index: int
+    sweep_index: int
+    confirmed_index: int
     time: pd.Timestamp
-    level_swept: float
-    direction: Direction   # "bearish" sweep = swept a high (liquidity above), reversal down expected
+    pool: LiquidityPool
+    direction: Direction
+
+    @property
+    def index(self) -> int:
+        """Compatibility alias for the geometric sweep candle."""
+        return self.sweep_index
+
+    @property
+    def level_swept(self) -> float:
+        return self.pool.price
+
+
+@dataclass
+class BreakerBlock:
+    """An inverted OB whose inversion is causally linked to a same-leg sweep."""
+    source_ob: "OrderBlock"
+    inversion_index: int
+    origin_swing: Swing
+    sweep: LiquiditySweep
+
+    @property
+    def direction(self) -> Direction:
+        return "bearish" if self.source_ob.direction == "bullish" else "bullish"
+
+    @property
+    def high(self) -> float:
+        return self.source_ob.high
+
+    @property
+    def low(self) -> float:
+        return self.source_ob.low
+
+
+@dataclass
+class MitigationBlock:
+    """An inverted OB without the complete same-leg sweep linkage."""
+    source_ob: "OrderBlock"
+    inversion_index: int
+
+    @property
+    def direction(self) -> Direction:
+        return "bearish" if self.source_ob.direction == "bullish" else "bullish"
+
+    @property
+    def high(self) -> float:
+        return self.source_ob.high
+
+    @property
+    def low(self) -> float:
+        return self.source_ob.low
 
 
 @dataclass
 class HTFPDArray:
-    """
-    Domain 4 spec: HTF PD array with tap quality tracking.
-
-    Primary matrix: 4H and Daily FVGs
-    Secondary: HTF Order Blocks + iFVGs (not yet implemented)
-
-    - Valid tap: wick to proximal edge
-    - High-quality tap: 50% CE (Consequent Encroachment)
-    - Invalidation: body close through distal (far) edge
-    """
-    array_type: Literal["fvg", "order_block", "ifvg"]
-    timeframe: str  # "4h", "daily"
+    """Typed FVG/OB/BB/MB zone with independent interaction and rejection state."""
+    array_type: Literal["fvg", "order_block", "breaker_block", "mitigation_block"]
+    timeframe: str
     direction: Direction
     top: float
     bottom: float
-    proximal_edge: float  # high for bullish, low for bearish
-    distal_edge: float    # low for bullish, high for bearish
-    ce_50: float          # 50% Consequent Encroachment
+    proximal_edge: float
+    distal_edge: float
+    ce_50: float
+    formed_index: int = 0
+    formed_time: Optional[pd.Timestamp] = None
+    source_id: str = ""
+    source: object = None
     valid: bool = True
-    tapped: bool = False
-    tap_quality: Optional[Literal["wick", "ce_50"]] = None
+    has_interacted: bool = False
+    interaction_index: Optional[int] = None
+    interaction_time: Optional[pd.Timestamp] = None
+    has_rejected: bool = False
+    is_mitigated: bool = False
+    mss_catalyst_used: bool = False
+    rejection_confirmed_index: Optional[int] = None
+    rejection_confirmed_time: Optional[pd.Timestamp] = None
     invalidated: bool = False
+    invalidation_index: Optional[int] = None
+    invalidation_time: Optional[pd.Timestamp] = None
+    interaction_expired: bool = False
+    interaction_expired_time: Optional[pd.Timestamp] = None
+
+    def __setattr__(self, name, value):
+        if name in {"is_mitigated", "mss_catalyst_used"}:
+            if not isinstance(value, bool):
+                raise TypeError(f"{name} must be bool")
+            if self.__dict__.get(name, False):
+                raise AttributeError(f"{name} is a permanent single-use state")
+        object.__setattr__(self, name, value)
+
+    @property
+    def high(self) -> float:
+        return self.top
+
+    @property
+    def low(self) -> float:
+        return self.bottom
 
     @classmethod
-    def from_fvg(cls, fvg: "FVG", timeframe: str) -> "HTFPDArray":
-        """Create HTF PD array from an FVG."""
-        proximal = fvg.bottom if fvg.direction == "bullish" else fvg.top
-        distal = fvg.top if fvg.direction == "bullish" else fvg.bottom
-        ce_50 = (fvg.top + fvg.bottom) / 2
+    def _from_zone(cls, array_type: str, direction: Direction, high: float,
+                   low: float, timeframe: str, formed_index: int,
+                   formed_time: Optional[pd.Timestamp], source: object,
+                   source_id: str) -> "HTFPDArray":
+        proximal = high if direction == "bullish" else low
+        distal = low if direction == "bullish" else high
         return cls(
-            array_type="fvg", timeframe=timeframe, direction=fvg.direction,
-            top=fvg.top, bottom=fvg.bottom,
-            proximal_edge=proximal, distal_edge=distal, ce_50=ce_50,
+            array_type=array_type, timeframe=timeframe, direction=direction,
+            top=float(high), bottom=float(low), proximal_edge=float(proximal),
+            distal_edge=float(distal), ce_50=(float(high) + float(low)) / 2,
+            formed_index=int(formed_index), formed_time=formed_time,
+            source=source, source_id=source_id,
         )
 
-    def check_tap(self, candle_high: float, candle_low: float, candle_close: float) -> None:
-        """Updates tap state and checks for invalidation per Domain 4 spec."""
-        if self.invalidated:
+    @classmethod
+    def from_fvg(cls, fvg: "FVG", timeframe: str,
+                 formed_time: Optional[pd.Timestamp] = None) -> "HTFPDArray":
+        return cls._from_zone(
+            "fvg", fvg.direction, fvg.high, fvg.low, timeframe,
+            fvg.end_index, formed_time, fvg,
+            f"fvg:{timeframe}:{fvg.start_index}:{fvg.end_index}",
+        )
+
+    @classmethod
+    def from_order_block(cls, ob: "OrderBlock", timeframe: str,
+                         formed_time: Optional[pd.Timestamp] = None) -> "HTFPDArray":
+        event_index = ob.confirmed_index
+        return cls._from_zone(
+            "order_block", ob.direction, ob.high, ob.low, timeframe,
+            event_index, formed_time, ob,
+            f"ob:{timeframe}:{ob.index}:{event_index}",
+        )
+
+    @classmethod
+    def from_breaker(cls, block: BreakerBlock, timeframe: str,
+                     formed_time: Optional[pd.Timestamp] = None) -> "HTFPDArray":
+        return cls._from_zone(
+            "breaker_block", block.direction, block.high, block.low, timeframe,
+            block.inversion_index, formed_time, block,
+            f"bb:{timeframe}:{block.source_ob.index}:{block.inversion_index}",
+        )
+
+    @classmethod
+    def from_mitigation(cls, block: MitigationBlock, timeframe: str,
+                        formed_time: Optional[pd.Timestamp] = None) -> "HTFPDArray":
+        return cls._from_zone(
+            "mitigation_block", block.direction, block.high, block.low, timeframe,
+            block.inversion_index, formed_time, block,
+            f"mb:{timeframe}:{block.source_ob.index}:{block.inversion_index}",
+        )
+
+    def update(self, df: pd.DataFrame, decision_index: int) -> None:
+        """Replay through decision_index; universal distal invalidation precedes rejection."""
+        if decision_index < 0 or decision_index >= len(df):
+            raise ValueError("decision_index is outside the dataframe")
+        if not self.valid:
             return
 
-        # Check for tap (wick into the zone)
-        if candle_low <= self.top and candle_high >= self.bottom:
-            if not self.tapped:
-                self.tapped = True
-                # Determine tap quality
-                if self.direction == "bullish":
-                    if candle_low <= self.ce_50:
-                        self.tap_quality = "ce_50"
-                    elif candle_low <= self.proximal_edge:
-                        self.tap_quality = "wick"
-                else:  # bearish
-                    if candle_high >= self.ce_50:
-                        self.tap_quality = "ce_50"
-                    elif candle_high >= self.proximal_edge:
-                        self.tap_quality = "wick"
+        def distal_breach(i: int) -> bool:
+            close = float(df["close"].iloc[i])
+            return close < self.bottom if self.direction == "bullish" else close > self.top
 
-        # Check for invalidation (body close through distal edge)
-        if self.direction == "bullish":
-            if candle_close < self.distal_edge:
-                self.invalidated = True
-                self.valid = False
-        else:  # bearish
-            if candle_close > self.distal_edge:
-                self.invalidated = True
-                self.valid = False
+        def mark_invalid(i: int) -> None:
+            self.valid = False
+            self.invalidated = True
+            self.invalidation_index = i
+            self.invalidation_time = df.index[i]
 
+        first_distal = next(
+            (i for i in range(self.formed_index + 1, decision_index + 1)
+             if distal_breach(i)),
+            None,
+        )
+
+        # Rejected/expired interactions remain historically recorded, while
+        # later distal invalidation is still tracked independently.
+        if self.is_mitigated:
+            start = (self.rejection_confirmed_index or 0) + 1
+            later = next(
+                (i for i in range(start, decision_index + 1) if distal_breach(i)),
+                None,
+            )
+            if later is not None:
+                mark_invalid(later)
+            return
+        if self.interaction_expired:
+            start = (self.interaction_index or 0) + 2
+            later = next(
+                (i for i in range(start, decision_index + 1) if distal_breach(i)),
+                None,
+            )
+            if later is not None:
+                mark_invalid(later)
+            return
+
+        if not self.has_interacted:
+            for t in range(self.formed_index + 1, decision_index + 1):
+                high = float(df["high"].iloc[t])
+                low = float(df["low"].iloc[t])
+                if low <= self.top and high >= self.bottom:
+                    self.has_interacted = True
+                    self.interaction_index = t
+                    self.interaction_time = df.index[t]
+                    break
+
+        # A distal close invalidates the array even if price never overlapped
+        # the zone. If it precedes the first interaction, no rejection can form.
+        if first_distal is not None and (
+            self.interaction_index is None or first_distal <= self.interaction_index
+        ):
+            mark_invalid(first_distal)
+            return
+        if not self.has_interacted or self.interaction_index is None:
+            return
+
+        t = self.interaction_index
+        if distal_breach(t):
+            mark_invalid(t)
+            return
+
+        o_t = float(df["open"].iloc[t])
+        c_t = float(df["close"].iloc[t])
+        midpoint = (self.top + self.bottom) / 2
+        if self.direction == "bearish":
+            path1 = c_t <= self.top and (
+                c_t < self.bottom or (c_t < o_t and c_t <= midpoint)
+            )
+        else:
+            path1 = c_t >= self.bottom and (
+                c_t > self.top or (c_t > o_t and c_t >= midpoint)
+            )
+        if path1:
+            self.has_rejected = True
+            self.is_mitigated = True
+            self.rejection_confirmed_index = t
+            self.rejection_confirmed_time = df.index[t]
+            later = next(
+                (i for i in range(t + 1, decision_index + 1) if distal_breach(i)),
+                None,
+            )
+            if later is not None:
+                mark_invalid(later)
+            return
+
+        t1 = t + 1
+        if decision_index < t1:
+            return
+        if distal_breach(t1):
+            mark_invalid(t1)
+            return
+        o1 = float(df["open"].iloc[t1])
+        c1 = float(df["close"].iloc[t1])
+        if self.direction == "bearish":
+            path2 = c1 <= self.top and (
+                c1 < self.bottom or (c1 < o1 and c1 < c_t)
+            )
+        else:
+            path2 = c1 >= self.bottom and (
+                c1 > self.top or (c1 > o1 and c1 > c_t)
+            )
+        if path2:
+            self.has_rejected = True
+            self.is_mitigated = True
+            self.rejection_confirmed_index = t1
+            self.rejection_confirmed_time = df.index[t1]
+            later = next(
+                (i for i in range(t1 + 1, decision_index + 1) if distal_breach(i)),
+                None,
+            )
+            if later is not None:
+                mark_invalid(later)
+        elif decision_index >= t1:
+            self.interaction_expired = True
+            self.interaction_expired_time = df.index[t1]
+            later = next(
+                (i for i in range(t1 + 1, decision_index + 1) if distal_breach(i)),
+                None,
+            )
+            if later is not None:
+                mark_invalid(later)
+
+
+@dataclass
+class HTFPDArrayProvider:
+    """Single typed source for HTF MSS catalysts and strategy POI consumers."""
+    arrays: list[HTFPDArray] = field(default_factory=list)
+
+    def add(self, array: HTFPDArray) -> None:
+        if not isinstance(array, HTFPDArray):
+            raise TypeError("HTFPDArrayProvider accepts only HTFPDArray values")
+        if any(existing.source_id == array.source_id for existing in self.arrays):
+            return
+        self.arrays.append(array)
+
+    def update_timeframe(self, timeframe: str, df: pd.DataFrame,
+                         decision_index: Optional[int] = None) -> None:
+        end = len(df) - 1 if decision_index is None else decision_index
+        for array in self.arrays:
+            if array.timeframe == timeframe:
+                array.update(df, end)
+
+    def strategy_pois(self, direction: Direction,
+                      decision_time: Optional[pd.Timestamp] = None) -> list[HTFPDArray]:
+        result = []
+        for array in self.arrays:
+            if array.direction != direction:
+                continue
+            if decision_time is not None:
+                if array.formed_time is not None and array.formed_time > decision_time:
+                    continue
+                if array.invalidation_time is not None and array.invalidation_time <= decision_time:
+                    continue
+                if (array.interaction_expired_time is not None
+                        and array.interaction_expired_time <= decision_time):
+                    continue
+            elif not array.valid:
+                continue
+            result.append(array)
+        return sorted(result, key=lambda a: (
+            a.formed_time.value if a.formed_time is not None else -1,
+            a.formed_index, a.source_id,
+        ))
+
+    def rejected_arrays(self, direction: Direction,
+                        decision_time: pd.Timestamp) -> list[HTFPDArray]:
+        """Return historically confirmed rejections visible at decision_time."""
+        result = []
+        decision_utc = pd.Timestamp(decision_time)
+        decision_utc = (decision_utc.tz_localize("UTC") if decision_utc.tzinfo is None
+                        else decision_utc.tz_convert("UTC"))
+        for array in self.arrays:
+            rejection_utc = (
+                pd.Timestamp(array.rejection_confirmed_time)
+                if array.rejection_confirmed_time is not None else None
+            )
+            if rejection_utc is not None:
+                rejection_utc = (rejection_utc.tz_localize("UTC") if rejection_utc.tzinfo is None
+                                 else rejection_utc.tz_convert("UTC"))
+            invalidation_utc = (
+                pd.Timestamp(array.invalidation_time)
+                if array.invalidation_time is not None else None
+            )
+            if invalidation_utc is not None:
+                invalidation_utc = (invalidation_utc.tz_localize("UTC") if invalidation_utc.tzinfo is None
+                                    else invalidation_utc.tz_convert("UTC"))
+            if (array.direction == direction and array.has_rejected
+                    and array.is_mitigated
+                    and array.rejection_confirmed_index is not None
+                    and rejection_utc is not None
+                    and rejection_utc <= decision_utc
+                    and (invalidation_utc is None or invalidation_utc > decision_utc)):
+                result.append(array)
+        return sorted(result, key=lambda a: (
+            a.rejection_confirmed_time.value,
+            a.rejection_confirmed_index, a.source_id
+        ))
+
+    def confirmed_mss_catalysts(self, direction: Direction,
+                                decision_time: pd.Timestamp) -> list[HTFPDArray]:
+        """Return confirmed, not-yet-used single-use MSS catalyst tokens."""
+        return [
+            array for array in self.rejected_arrays(direction, decision_time)
+            if not array.mss_catalyst_used
+        ]
+
+    def claim_mss_catalyst(self, direction: Direction,
+                           decision_time: pd.Timestamp) -> Optional[HTFPDArray]:
+        """Atomically consume the newest eligible rejection token for one MSS event."""
+        candidates = self.confirmed_mss_catalysts(direction, decision_time)
+        if not candidates:
+            return None
+        selected = candidates[-1]
+        selected.mss_catalyst_used = True
+        return selected
+
+    def supports_order_block(self, ob: "OrderBlock",
+                             decision_time: pd.Timestamp,
+                             tolerance: float = 0.0010) -> bool:
+        """Require same-direction spatial confluence plus a confirmed historical rejection."""
+        if ob.cisd_event is None:
+            return False
+        for array in self.rejected_arrays(ob.direction, decision_time):
+            overlaps_or_near = (
+                ob.low <= array.top + tolerance
+                and ob.high >= array.bottom - tolerance
+            )
+            if overlaps_or_near:
+                return True
+        return False
 
 @dataclass
 class StructureEvent:
     """
-    One structural break, classified per the Domain 1 spec:
+    One structural break.
 
-    - BOS: body close beyond the current EXTERNAL swing, same direction as
-      the existing external trend. Continuation, no displacement required.
-    - CHOCH: body close beyond the current INTERNAL swing, opposite the
-      internal micro-trend. Early warning only, no displacement required.
-    - MSS: body close beyond the current EXTERNAL swing, opposite the
-      external trend, AND the breaking leg contains an FVG (displacement).
-      A confirmed MSS is what promotes/redefines external structure.
+    - EXTERNAL_BOS: same-direction external continuation; preserves trend.
+    - EXTERNAL_CHOCH: opposing external break without both strong
+      displacement and a qualifying causal reversal catalyst; preserves trend.
+    - EXTERNAL_MSS: opposing external break with both requirements; flips trend.
+    - BOS / CHOCH: existing internal-structure event labels.
+    FVG is optional event metadata and is not an MSS prerequisite.
     """
-    kind: Literal["BOS", "CHOCH", "MSS"]
+    kind: Literal["BOS", "CHOCH", "EXTERNAL_BOS", "EXTERNAL_CHOCH", "EXTERNAL_MSS"]
     index: int
     time: pd.Timestamp
     direction: Direction           # direction the market is now confirmed into
     broken_swing: Swing
     scope: Literal["internal", "external"]
-    fvg: Optional[FVG] = None      # the displacement FVG, populated for MSS only
+    fvg: Optional[FVG] = None      # optional local FVG metadata; never an MSS gate
     precondition_checked: bool = False  # see analyze_market_structure() docstring
+    displacement_status: Optional[DisplacementStatus] = None
+    displacement_reason: str = ""
+    structural_origin: Optional[Swing] = None
+    liquidity_sweep: Optional[LiquiditySweep] = None
+    htf_pd_array: Optional[HTFPDArray] = None
+    htf_catalyst_claimed: bool = False
+    catalyst_ref: Optional[object] = None
 
 
 @dataclass
@@ -253,6 +665,9 @@ class StructureState:
     external_trend: Optional[Direction] = None
     external_high: Optional[Swing] = None
     external_low: Optional[Swing] = None
+    transition_origin_high: Optional[Swing] = None
+    transition_origin_low: Optional[Swing] = None
+    internal_rebuild_after_index: Optional[int] = None
     events: list = field(default_factory=list)  # list[StructureEvent]
 
     @property
@@ -262,7 +677,7 @@ class StructureState:
     @property
     def last_mss(self) -> Optional[StructureEvent]:
         for e in reversed(self.events):
-            if e.kind == "MSS":
+            if e.kind == "EXTERNAL_MSS":
                 return e
         return None
 
@@ -271,7 +686,7 @@ class StructureState:
 # Swing detection
 # ---------------------------------------------------------------------------
 
-def detect_swings(df: pd.DataFrame) -> list[Swing]:
+def detect_swings(df: pd.DataFrame, fvgs: Optional[list[FVG]] = None) -> list[Swing]:
     """
     Strict ICT 3-candle rule (Domain 1 spec, confirmed):
 
@@ -292,6 +707,9 @@ def detect_swings(df: pd.DataFrame) -> list[Swing]:
     wide (currently 3-candle-each-side) window to reduce noise, but per the
     confirmed spec we now use ICT's original 1-candle-each-side definition,
     which catches more (and smaller) swing points.
+
+    Pass the active FVG collection when one exists so rebalance token
+    consumption and M1 promotion mutate the same lifecycle objects.
     """
     swings = []
     highs = df["high"].values
@@ -305,7 +723,20 @@ def detect_swings(df: pd.DataFrame) -> list[Swing]:
             while j < n and highs[j] == highs[i]:
                 j += 1
             if j < n and highs[j] < highs[i]:
-                swings.append(Swing(index=i, time=df.index[i], price=highs[i], kind="high"))
+                swings.append(Swing(
+                    pivot_index=i,
+                    pivot_time=df.index[i],
+                    confirmed_index=j,
+                    confirmed_time=df.index[j],
+                    price=highs[i],
+                    kind="high",
+                    tier="STH",
+                    qualification_source="three_bar",
+                    confirmed_ith_index=None,
+                    confirmed_itl_index=None,
+                    confirmed_lth_index=None,
+                    confirmed_ltl_index=None,
+                ))
 
         # --- swing low candidate ---
         if lows[i] < lows[i - 1]:
@@ -313,9 +744,199 @@ def detect_swings(df: pd.DataFrame) -> list[Swing]:
             while j < n and lows[j] == lows[i]:
                 j += 1
             if j < n and lows[j] > lows[i]:
-                swings.append(Swing(index=i, time=df.index[i], price=lows[i], kind="low"))
+                swings.append(Swing(
+                    pivot_index=i,
+                    pivot_time=df.index[i],
+                    confirmed_index=j,
+                    confirmed_time=df.index[j],
+                    price=lows[i],
+                    kind="low",
+                    tier="STL",
+                    qualification_source="three_bar",
+                    confirmed_ith_index=None,
+                    confirmed_itl_index=None,
+                    confirmed_lth_index=None,
+                    confirmed_ltl_index=None,
+                ))
+
+    # FVG_REBALANCE is a distinct, mandatory ITH/ITL promotion route.
+    # Run it before LTH/LTL qualification so its promoted pivots can flank
+    # higher-tier structures. Geometric qualification remains independent.
+    active_fvgs = fvgs if fvgs is not None else detect_fvgs(df)
+    _qualify_geometric_intermediate_tiers(df, swings, len(df) - 1)
+    _apply_fvg_rebalance_promotions(df, swings, active_fvgs, len(df) - 1)
+    _qualify_geometric_long_term_tiers(df, swings, len(df) - 1)
 
     return swings
+
+
+def _set_tier_confirmation(swing: Swing, field_name: str, confirmed_index: int,
+                           source: str) -> bool:
+    """Apply the H2 None-to-index write-once guard for one tier."""
+    if field_name not in Swing._TIER_FIELDS:
+        raise ValueError(f"Unknown swing tier field: {field_name}")
+    if getattr(swing, field_name) is not None:
+        return False
+    setattr(swing, field_name, int(confirmed_index))
+    # Preserve the FVG_REBALANCE provenance when it created the first
+    # intermediate-tier qualification; geometric higher-tier promotion
+    # must not erase that historical route.
+    if source == "FVG_REBALANCE" or swing.qualification_source == "three_bar":
+        swing.qualification_source = source
+    return True
+
+
+def _has_unbroken_high_close(df: pd.DataFrame, swing: Swing,
+                             end_index: int) -> bool:
+    """A high pivot remains unbroken when every closed candle stays <= it."""
+    closes = df["close"].values
+    return bool(np.all(closes[swing.pivot_index + 1:end_index + 1] <= swing.price))
+
+
+def _has_unbroken_low_close(df: pd.DataFrame, swing: Swing,
+                            end_index: int) -> bool:
+    """A low pivot remains unbroken when every closed candle stays >= it."""
+    closes = df["close"].values
+    return bool(np.all(closes[swing.pivot_index + 1:end_index + 1] >= swing.price))
+
+
+def _qualify_geometric_intermediate_tiers(
+    df: pd.DataFrame, swings: list[Swing], eval_index: int
+) -> None:
+    """Qualify ITH/ITL from immediately adjacent confirmed STH/STL pivots."""
+    highs = sorted(
+        (s for s in swings if s.tier == "STH" and s.confirmed_index <= eval_index),
+        key=lambda s: s.pivot_index,
+    )
+    lows = sorted(
+        (s for s in swings if s.tier == "STL" and s.confirmed_index <= eval_index),
+        key=lambda s: s.pivot_index,
+    )
+
+    for i in range(1, len(highs) - 1):
+        left, center, right = highs[i - 1], highs[i], highs[i + 1]
+        if (center.confirmed_ith_index is None
+                and right.confirmed_index <= eval_index
+                and left.price < center.price > right.price
+                and _has_unbroken_high_close(df, center, right.confirmed_index)):
+            _set_tier_confirmation(
+                center, "confirmed_ith_index", right.confirmed_index, "geometric"
+            )
+
+    for i in range(1, len(lows) - 1):
+        left, center, right = lows[i - 1], lows[i], lows[i + 1]
+        if (center.confirmed_itl_index is None
+                and right.confirmed_index <= eval_index
+                and left.price > center.price < right.price
+                and _has_unbroken_low_close(df, center, right.confirmed_index)):
+            _set_tier_confirmation(
+                center, "confirmed_itl_index", right.confirmed_index, "geometric"
+            )
+
+
+def _apply_fvg_rebalance_promotions(
+    df: pd.DataFrame, swings: list[Swing], fvgs: list[FVG], eval_index: int
+) -> None:
+    """Consume each FVG's first post-formation overlap and promote a confirmed rejection pivot."""
+    highs = df["high"].values
+    lows = df["low"].values
+    closes = df["close"].values
+
+    for fvg in fvgs:
+        if fvg.rebalance_consumed:
+            continue
+        touch_index = None
+        for t in range(fvg.end_index + 1, min(eval_index, len(df) - 1) + 1):
+            if lows[t] <= fvg.high and highs[t] >= fvg.low:
+                touch_index = t
+                break
+        if touch_index is None:
+            continue
+
+        # First overlap permanently consumes the token, including a
+        # same-candle distal-edge breach (which cannot promote).
+        fvg.rebalance_consumed = True
+        if ((fvg.direction == "bearish" and closes[touch_index] > fvg.high)
+                or (fvg.direction == "bullish" and closes[touch_index] < fvg.low)):
+            continue
+
+        if fvg.direction == "bearish":
+            candidates = sorted(
+                (s for s in swings
+                 if s.kind == "high"
+                 and s.pivot_index > touch_index
+                 and s.confirmed_index <= eval_index),
+                key=lambda s: (s.confirmed_index, s.pivot_index),
+            )
+            tier_field = "confirmed_ith_index"
+        else:
+            candidates = sorted(
+                (s for s in swings
+                 if s.kind == "low"
+                 and s.pivot_index > touch_index
+                 and s.confirmed_index <= eval_index),
+                key=lambda s: (s.confirmed_index, s.pivot_index),
+            )
+            tier_field = "confirmed_itl_index"
+
+        for rejection_pivot in candidates:
+            # A later distal close cancels the pending catalyst before the
+            # rejection pivot is confirmed. The confirmation candle itself
+            # is included in this causal interval.
+            later_closes = closes[touch_index + 1:rejection_pivot.confirmed_index + 1]
+            distal_breach = (
+                np.any(later_closes > fvg.high) if fvg.direction == "bearish"
+                else np.any(later_closes < fvg.low)
+            )
+            if distal_breach:
+                break
+            _set_tier_confirmation(
+                rejection_pivot, tier_field,
+                rejection_pivot.confirmed_index, "FVG_REBALANCE"
+            )
+            break
+
+
+def _qualify_geometric_long_term_tiers(
+    df: pd.DataFrame, swings: list[Swing], eval_index: int
+) -> None:
+    """Qualify LTH/LTL from immediately adjacent confirmed ITH/ITL pivots."""
+    highs = sorted(
+        (s for s in swings
+         if s.confirmed_ith_index is not None
+         and s.confirmed_ith_index <= eval_index),
+        key=lambda s: s.pivot_index,
+    )
+    lows = sorted(
+        (s for s in swings
+         if s.confirmed_itl_index is not None
+         and s.confirmed_itl_index <= eval_index),
+        key=lambda s: s.pivot_index,
+    )
+
+    for i in range(1, len(highs) - 1):
+        left, center, right = highs[i - 1], highs[i], highs[i + 1]
+        right_confirmed = right.confirmed_ith_index
+        if (center.confirmed_lth_index is None
+                and right_confirmed is not None
+                and right_confirmed <= eval_index
+                and left.price < center.price > right.price
+                and _has_unbroken_high_close(df, center, right_confirmed)):
+            _set_tier_confirmation(
+                center, "confirmed_lth_index", right_confirmed, "geometric"
+            )
+
+    for i in range(1, len(lows) - 1):
+        left, center, right = lows[i - 1], lows[i], lows[i + 1]
+        right_confirmed = right.confirmed_itl_index
+        if (center.confirmed_ltl_index is None
+                and right_confirmed is not None
+                and right_confirmed <= eval_index
+                and left.price > center.price < right.price
+                and _has_unbroken_low_close(df, center, right_confirmed)):
+            _set_tier_confirmation(
+                center, "confirmed_ltl_index", right_confirmed, "geometric"
+            )
 
 
 # ---------------------------------------------------------------------------
@@ -370,114 +991,217 @@ def mark_filled_fvgs(fvgs: list[FVG], df: pd.DataFrame) -> None:
 # Domain 3: Displacement Quality (Run-Level Analysis)
 # ---------------------------------------------------------------------------
 
-def calculate_atr(df: pd.DataFrame, period: int = 14) -> float:
-    """Computes the current ATR(period) from the end of the dataframe."""
-    if len(df) < period + 1:
-        return 0.0
-    highs = df["high"].values
-    lows = df["low"].values
-    closes = df["close"].values
-    tr = np.maximum(highs[1:] - lows[1:],
-                    np.maximum(np.abs(highs[1:] - closes[:-1]),
-                              np.abs(lows[1:] - closes[:-1])))
-    if len(tr) < period:
-        return float(np.mean(tr)) if len(tr) > 0 else 0.0
-    return float(np.mean(tr[-period:]))
-
-
-def check_run_displacement_quality(df: pd.DataFrame, start_idx: int, end_idx: int,
-                                   direction: Direction, fvgs: list[FVG], atr: float) -> tuple[bool, str]:
+def calculate_atr(
+    df: pd.DataFrame,
+    period: int = 14,
+    evaluation_index: Optional[int] = None,
+) -> Optional[float]:
     """
-    Domain 3 Spec: Judge displacement at the run level.
-    Treat consecutive same-direction candles as one macro institutional candle.
+    Return prior Wilder ATR(period), excluding the evaluation candle.
 
-    Requirements:
-    1. Net body (first open to last close) >= 70% of total range
-    2. Total range >= 1.5 * ATR(14) (volatility expansion)
-    3. Must leave an FVG in the breaking leg
+    evaluation_index is the candle being evaluated (or len(df) for the
+    next unseen candle). True-range observations are built only from candles
+    strictly before that index. The first ATR is the SMA of the first
+    period valid true ranges; subsequent values use Wilder smoothing.
 
-    For isolated displacement candles: if the run contains a single outsized candle
-    that creates an FVG, handle per Domain 3 isolated-displacement exception (already
-    implemented in _check_isolated_displacement).
+    None means unavailable or invalid. Zero ATR is deliberately unavailable
+    so callers cannot accidentally treat it as a passing volatility filter.
     """
-    first_open = df["open"].iloc[start_idx]
-    last_close = df["close"].iloc[end_idx]
-    run_high = df["high"].iloc[start_idx:end_idx + 1].max()
-    run_low = df["low"].iloc[start_idx:end_idx + 1].min()
-    total_range = run_high - run_low
+    if isinstance(period, bool) or not isinstance(period, int) or period < 1:
+        return None
+    if not isinstance(df, pd.DataFrame):
+        return None
+    if not {"high", "low", "close"}.issubset(df.columns):
+        return None
 
-    if total_range == 0:
-        return False, "Zero range run"
+    if evaluation_index is None:
+        evaluation_index = len(df)
+    if (isinstance(evaluation_index, bool)
+            or not isinstance(evaluation_index, int)
+            or evaluation_index < 0
+            or evaluation_index > len(df)):
+        return None
 
-    net_body = abs(last_close - first_open)
-    body_ratio = net_body / total_range
+    true_ranges = []
+    for i in range(1, evaluation_index):
+        try:
+            high = float(df["high"].iloc[i])
+            low = float(df["low"].iloc[i])
+            previous_close = float(df["close"].iloc[i - 1])
+        except (TypeError, ValueError, IndexError):
+            return None
 
-    # 1. Net Body Ratio >= 70%
-    if body_ratio < 0.70:
-        return False, f"Low body ratio: {body_ratio:.2%} < 70%"
+        if not all(np.isfinite(value) for value in (high, low, previous_close)):
+            return None
+        if high < low:
+            return None
 
-    # 2. Volatility Expansion >= 1.5x ATR
-    if atr > 0 and total_range < 1.5 * atr:
-        return False, f"Insufficient expansion: {total_range:.5f} < 1.5*ATR ({1.5*atr:.5f})"
+        true_range = max(
+            high - low,
+            abs(high - previous_close),
+            abs(low - previous_close),
+        )
+        if not np.isfinite(true_range) or true_range < 0:
+            return None
+        true_ranges.append(float(true_range))
 
-    # 3. FVG Requirement
-    has_fvg = any(f.direction == direction and start_idx <= f.start_index <= end_idx for f in fvgs)
-    if not has_fvg:
-        return False, "No FVG left in the displacement leg"
+    if len(true_ranges) < period:
+        return None
 
-    return True, f"Displacement quality confirmed (body {body_ratio:.1%}, range {total_range/atr:.1f}x ATR)"
+    atr = float(np.mean(true_ranges[:period]))
+    for true_range in true_ranges[period:]:
+        atr = ((atr * (period - 1)) + true_range) / period
+
+    if not np.isfinite(atr) or atr <= 0:
+        return None
+    return float(atr)
+
+
+def check_run_displacement_quality(
+    df: pd.DataFrame,
+    start_idx: int,
+    end_idx: int,
+    direction: Direction,
+    fvgs: list[FVG],
+    atr: Optional[float],
+) -> tuple[DisplacementStatus, str]:
+    """
+    Fail-closed displacement assessment while Decision 6 thresholds remain open.
+
+    The 70% body and 1.5x ATR values are provisional, not mandatory. The
+    single-candle and multi-candle-leg measurement contract is also pending.
+    Consequently, even a valid prior ATR cannot qualify strong displacement
+    yet. FVG presence is intentionally not a displacement-quality criterion.
+    """
+    if (isinstance(start_idx, bool) or not isinstance(start_idx, int)
+            or isinstance(end_idx, bool) or not isinstance(end_idx, int)
+            or start_idx < 0 or end_idx < start_idx or end_idx >= len(df)):
+        return (
+            DisplacementStatus.UNAVAILABLE_PENDING,
+            "Invalid or unavailable displacement measurement interval",
+        )
+
+    if direction not in ("bullish", "bearish"):
+        return (
+            DisplacementStatus.UNAVAILABLE_PENDING,
+            "Invalid displacement direction",
+        )
+
+    if (atr is None or isinstance(atr, bool)
+            or not isinstance(atr, (int, float, np.number))
+            or not np.isfinite(atr) or atr <= 0):
+        return (
+            DisplacementStatus.UNAVAILABLE_PENDING,
+            "Prior Wilder ATR(14) is unavailable or invalid; fail closed",
+        )
+
+    return (
+        DisplacementStatus.UNAVAILABLE_PENDING,
+        "Strong-displacement thresholds and leg measurement contract are pending approval",
+    )
 
 
 # ---------------------------------------------------------------------------
 # Displacement detection (structure break + must contain an FVG)
 # ---------------------------------------------------------------------------
 
-def detect_displacement_legs(df: pd.DataFrame, swings: list[Swing], fvgs: list[FVG]) -> list[DisplacementLeg]:
+def detect_displacement_legs(df: pd.DataFrame, swings: list[Swing],
+                              fvgs: list[FVG]) -> list[DisplacementLeg]:
     """
-    A displacement leg is confirmed when price breaks a prior swing point
-    AND the move contains at least one FVG.
+    Detect causal displacement legs.
+
+    A leg becomes knowable on the candle that closes beyond its origin
+    swing. The origin swing and at least one supporting FVG must already
+    be confirmed by that break candle.
     """
     legs = []
     swing_highs = [s for s in swings if s.kind == "high"]
     swing_lows = [s for s in swings if s.kind == "low"]
     closes = df["close"].values
+    highs = df["high"].values
+    lows = df["low"].values
 
-    # Bullish displacement: close breaks above a prior swing high
+    # Bullish displacement: close breaks above a confirmed prior swing high.
     for sh in swing_highs:
-        for i in range(sh.index + 1, len(df)):
+        for i in range(sh.pivot_index + 1, len(df)):
             if closes[i] > sh.price:
-                leg_fvgs = [f for f in fvgs if f.direction == "bullish"
-                            and sh.index <= f.start_index <= i]
+                # The first break must occur after the origin swing is known.
+                # A later candle remaining beyond an earlier break is not a
+                # fresh, causally valid displacement event.
+                if i < sh.confirmed_index:
+                    break
+                leg_fvgs = [
+                    f for f in fvgs
+                    if f.direction == "bullish"
+                    and sh.pivot_index <= f.start_index
+                    and f.end_index <= i
+                ]
                 if leg_fvgs:
-                    extreme = df["high"].iloc[sh.index:i + 1].max()
+                    prior_atr = calculate_atr(df, 14, evaluation_index=i)
+                    quality_status, quality_reason = check_run_displacement_quality(
+                        df, sh.pivot_index, i, "bullish", leg_fvgs, prior_atr
+                    )
+                    segment = highs[sh.pivot_index:i + 1]
+                    extreme_offset = int(np.argmax(segment))
+                    extreme_index = sh.pivot_index + extreme_offset
+                    extreme = float(highs[extreme_index])
                     legs.append(DisplacementLeg(
-                        start_index=sh.index, end_index=i,
-                        direction="bullish", origin_swing=sh,
-                        extreme_price=extreme, fvgs=leg_fvgs,
+                        start_index=sh.pivot_index,
+                        end_index=i,
+                        direction="bullish",
+                        origin_swing=sh,
+                        extreme_price=extreme,
+                        confirmed_index=i,
+                        start_pivot_index=sh.pivot_index,
+                        end_pivot_index=extreme_index,
+                        start_price=float(sh.price),
+                        end_price=extreme,
+                        displacement_status=quality_status,
+                        displacement_reason=quality_reason,
+                        fvgs=leg_fvgs,
                     ))
-                break  # only need the first break past this swing
+                break  # only the first close beyond this origin swing
 
-    # Bearish displacement: close breaks below a prior swing low
+    # Bearish displacement: close breaks below a confirmed prior swing low.
     for sl in swing_lows:
-        for i in range(sl.index + 1, len(df)):
+        for i in range(sl.pivot_index + 1, len(df)):
             if closes[i] < sl.price:
-                leg_fvgs = [f for f in fvgs if f.direction == "bearish"
-                            and sl.index <= f.start_index <= i]
+                # Mirror the bullish confirmation-time constraint.
+                if i < sl.confirmed_index:
+                    break
+                leg_fvgs = [
+                    f for f in fvgs
+                    if f.direction == "bearish"
+                    and sl.pivot_index <= f.start_index
+                    and f.end_index <= i
+                ]
                 if leg_fvgs:
-                    extreme = df["low"].iloc[sl.index:i + 1].min()
+                    prior_atr = calculate_atr(df, 14, evaluation_index=i)
+                    quality_status, quality_reason = check_run_displacement_quality(
+                        df, sl.pivot_index, i, "bearish", leg_fvgs, prior_atr
+                    )
+                    segment = lows[sl.pivot_index:i + 1]
+                    extreme_offset = int(np.argmin(segment))
+                    extreme_index = sl.pivot_index + extreme_offset
+                    extreme = float(lows[extreme_index])
                     legs.append(DisplacementLeg(
-                        start_index=sl.index, end_index=i,
-                        direction="bearish", origin_swing=sl,
-                        extreme_price=extreme, fvgs=leg_fvgs,
+                        start_index=sl.pivot_index,
+                        end_index=i,
+                        direction="bearish",
+                        origin_swing=sl,
+                        extreme_price=extreme,
+                        confirmed_index=i,
+                        start_pivot_index=sl.pivot_index,
+                        end_pivot_index=extreme_index,
+                        start_price=float(sl.price),
+                        end_price=extreme,
+                        displacement_status=quality_status,
+                        displacement_reason=quality_reason,
+                        fvgs=leg_fvgs,
                     ))
                 break
 
     return legs
-
-
-# ---------------------------------------------------------------------------
-# Order Block identification
-# largest-range opposing candle within the displacement leg, full H-L zone
 # ---------------------------------------------------------------------------
 
 def identify_order_block(df: pd.DataFrame, leg: DisplacementLeg) -> Optional[OrderBlock]:
@@ -503,44 +1227,50 @@ def identify_order_block(df: pd.DataFrame, leg: DisplacementLeg) -> Optional[Ord
 # Sticky dealing range -> premium / discount
 # ---------------------------------------------------------------------------
 
-def build_dealing_range(legs: list[DisplacementLeg]) -> Optional[DealingRange]:
+def build_dealing_range(
+    legs: list[DisplacementLeg],
+    *,
+    external_trend: Optional[Direction],
+    decision_index: int,
+) -> Optional[DealingRange]:
     """
-    The dealing range is anchored to the MOST RECENT qualifying displacement
-    leg (structure break + FVG). It stays fixed until a new qualifying
-    displacement leg supersedes it -- callers should re-run this each time
-    new candles close and simply take the latest leg.
+    Select the chronologically latest eligible displacement leg.
+
+    Only legs confirmed by decision_index are visible. The complete
+    five-field key makes selection independent of bullish/bearish append
+    order and deterministic when multiple legs share a confirmation candle.
     """
-    if not legs:
+    if (not isinstance(decision_index, int)
+            or isinstance(decision_index, bool)
+            or decision_index < 0):
+        raise ValueError("decision_index must be a non-negative integer")
+    if external_trend not in (None, "bullish", "bearish"):
+        raise ValueError("external_trend must be 'bullish', 'bearish', or None")
+
+    eligible = [
+        leg for leg in legs
+        if leg.confirmed_index <= decision_index
+    ]
+    if not eligible:
         return None
-    latest = legs[-1]
-    high = max(latest.origin_swing.price, latest.extreme_price)
-    low = min(latest.origin_swing.price, latest.extreme_price)
+
+    def selection_key(leg: DisplacementLeg) -> tuple:
+        if external_trend is None:
+            direction_rank = 1 if leg.direction == "bullish" else 0
+        else:
+            direction_rank = 1 if leg.direction == external_trend else 0
+        return (
+            leg.confirmed_index,
+            leg.end_pivot_index,
+            leg.magnitude,
+            leg.start_pivot_index,
+            direction_rank,
+        )
+
+    latest = max(eligible, key=selection_key)
+    high = max(latest.start_price, latest.end_price)
+    low = min(latest.start_price, latest.end_price)
     return DealingRange(high=high, low=low, formed_by=latest)
-
-
-def relevant_pd_array(dealing_range: DealingRange, fvgs: list[FVG], bias: Direction) -> Optional[FVG]:
-    """
-    The FVG that matters: on the premium side if bias is bearish,
-    discount side if bias is bullish.
-    """
-    mid = dealing_range.midpoint
-    candidates = []
-    for f in fvgs:
-        if f.filled:
-            continue
-        center = (f.top + f.bottom) / 2
-        if not (dealing_range.low <= center <= dealing_range.high):
-            continue
-        in_premium = center > mid
-        if bias == "bearish" and in_premium and f.direction == "bearish":
-            candidates.append(f)
-        elif bias == "bullish" and not in_premium and f.direction == "bullish":
-            candidates.append(f)
-
-    if not candidates:
-        return None
-    # prefer the most recent one
-    return max(candidates, key=lambda f: f.start_index)
 
 
 # ---------------------------------------------------------------------------
@@ -587,127 +1317,188 @@ def detect_equal_levels(swings: list[Swing], tolerance_pips: float = 0.0005) -> 
     return clusters
 
 
-def find_nearest_liquidity_level(df: pd.DataFrame, swings: list[Swing], current_index: int,
-                                  direction: Direction, range_extreme: float,
-                                  equal_tolerance_pips: float = 0.0005,
-                                  pdh: Optional[float] = None,
-                                  pdl: Optional[float] = None,
-                                  pwh: Optional[float] = None,
-                                  pwl: Optional[float] = None) -> float:
-    """
-    Returns the nearest liquidity level price to target for a sweep (Domain 5).
-    Considers (in priority order):
-    1. Equal highs/lows clusters (highest-probability liquidity pools)
-    2. Previous Day / Previous Week extremes (major institutional reference points)
-    3. The dealing-range extreme
-    4. Recent swing highs/lows
+def find_nearest_liquidity_level(
+    df: pd.DataFrame,
+    swings: list[Swing],
+    decision_index: int,
+    direction: Direction,
+    range_extreme: float,
+    equal_tolerance_pips: float = 0.0005,
+    range_confirmed_index: Optional[int] = None,
+    pdh: Optional[float] = None,
+    pdl: Optional[float] = None,
+    pwh: Optional[float] = None,
+    pwl: Optional[float] = None,
+) -> Optional[LiquidityPool]:
+    """Return the nearest causally eligible, typed liquidity pool."""
+    if isinstance(decision_index, bool) or not isinstance(decision_index, int):
+        raise ValueError("decision_index must be an integer")
+    if decision_index < 0 or decision_index >= len(df):
+        raise ValueError("decision_index is outside the dataframe")
+    kind = "high" if direction == "bearish" else "low"
+    candidates: list[LiquidityPool] = []
 
-    Chooses whichever qualifying level is closest to current price.
-    """
-    current_price = df["close"].iloc[current_index]
-    kind = "high" if direction == "bearish" else "low"  # sweeping a high implies bearish reversal expectation
-    relevant_swings = [s for s in swings if s.kind == kind and s.index < current_index]
+    eligible_swings = [
+        swing for swing in swings
+        if swing.kind == kind and swing.confirmed_index <= decision_index
+        and swing.pivot_index < decision_index
+    ]
+    # Preserve the legacy five most-extreme individual swing candidates.
+    ordered_swings = sorted(eligible_swings, key=lambda swing: swing.price)
+    selected_swings = ordered_swings[-5:] if kind == "high" else ordered_swings[:5]
+    for swing in selected_swings:
+        candidates.append(LiquidityPool(
+            id=f"swing:{kind}:{swing.pivot_index}:{swing.confirmed_index}",
+            price=float(swing.price), kind=kind,
+            confirmed_index=swing.confirmed_index,
+        ))
 
-    candidates = [range_extreme]
+    # Equal-level clusters become eligible only when every member swing is confirmed.
+    eligible_for_clusters = [
+        swing for swing in swings
+        if swing.kind == kind and swing.confirmed_index <= decision_index
+        and swing.pivot_index < decision_index
+    ]
+    for cluster in detect_equal_levels(
+        eligible_for_clusters, tolerance_pips=equal_tolerance_pips
+    ):
+        if cluster["kind"] != kind:
+            continue
+        members = cluster["swings"]
+        candidates.append(LiquidityPool(
+            id="equal:{}:{}".format(
+                kind, ",".join(str(x.pivot_index) for x in sorted(
+                    members, key=lambda item: item.pivot_index
+                ))
+            ),
+            price=float(cluster["price"]),
+            kind=kind,
+            confirmed_index=max(x.confirmed_index for x in members),
+        ))
 
-    # Major session/calendar levels
-    if kind == "high":
-        if pdh is not None:
-            candidates.append(pdh)
-        if pwh is not None:
-            candidates.append(pwh)
-    else:
-        if pdl is not None:
-            candidates.append(pdl)
-        if pwl is not None:
-            candidates.append(pwl)
+    # The active range extreme is only knowable when its originating leg is confirmed.
+    # Do not promote un-timestamped calendar levels into causal pools.
+    range_confirmed = range_confirmed_index
+    if range_confirmed is not None and (
+        isinstance(range_confirmed, bool) or not isinstance(range_confirmed, int)
+        or range_confirmed < 0 or range_confirmed > decision_index
+    ):
+        raise ValueError("range_confirmed_index must be a valid prior/current integer index")
+    if range_confirmed is not None:
+        candidates.append(LiquidityPool(
+            id=f"range:{kind}:{range_confirmed}:{float(range_extreme):.12g}",
+            price=float(range_extreme), kind=kind,
+            confirmed_index=range_confirmed,
+        ))
 
-    # Equal highs/lows pools (Domain 5: high priority)
-    equal_pools = detect_equal_levels(relevant_swings, tolerance_pips=equal_tolerance_pips)
-    for pool in equal_pools:
-        if pool["kind"] == kind:
-            candidates.append(pool["price"])
-
-    # Recent swing points
-    if relevant_swings:
-        prices = sorted(s.price for s in relevant_swings)
-        candidates.extend(prices[-5:] if kind == "high" else prices[:5])
-
-    # Nearest candidate to current price
-    return min(candidates, key=lambda p: abs(p - current_price))
+    # Calendar levels have no confirmation metadata in the current caller contract;
+    # omit them rather than assigning a fabricated confirmation timestamp.
+    current_price = float(df["close"].iloc[decision_index])
+    if not candidates:
+        return None
+    return min(candidates, key=lambda pool: (
+        abs(pool.price - current_price), -pool.confirmed_index, pool.id
+    ))
 
 
-def compute_structural_sl(df: pd.DataFrame, swings: list[Swing], ob: OrderBlock,
-                          sweep: LiquiditySweep, buffer_pips: float = 0.0004) -> float:
-    """
-    For rapid CISD OBs using the alternate entry path (Domain 5):
-    The entry is at the confirming candle's open, and the SL cannot sit tightly
-    around the small OB candle itself. Instead, it must sit beyond the structural
-    liquidity sweep high/low that initiated the reversal leg, plus a small buffer.
-
-    - Bullish trade: SL below the swept low
-    - Bearish trade: SL above the swept high
-    """
+def compute_structural_sl(
+    df: pd.DataFrame,
+    swings: list[Swing],
+    ob: OrderBlock,
+    sweep: LiquiditySweep,
+    buffer_pips: float = 0.0004,
+) -> float:
+    """Place the structural stop beyond the sweep, using only event-known swings."""
+    event_index = ob.cisd_event.index if ob.cisd_event is not None else -1
+    eligible = [
+        swing for swing in swings
+        if swing.confirmed_index <= event_index
+        and abs(swing.pivot_index - sweep.sweep_index) <= 5
+    ]
     if ob.direction == "bullish":
-        # Find the lowest point of the sweep / reversal leg
-        sweep_low = min(df["low"].iloc[sweep.index], sweep.level_swept)
-        # Check if any swing low in the immediate vicinity is even lower
-        nearby_lows = [s.price for s in swings if s.kind == "low"
-                       and abs(s.index - sweep.index) <= 5]
-        lowest = min([sweep_low] + nearby_lows)
-        return lowest - buffer_pips
-    else:
-        sweep_high = max(df["high"].iloc[sweep.index], sweep.level_swept)
-        nearby_highs = [s.price for s in swings if s.kind == "high"
-                        and abs(s.index - sweep.index) <= 5]
-        highest = max([sweep_high] + nearby_highs)
-        return highest + buffer_pips
+        sweep_low = min(float(df["low"].iloc[sweep.sweep_index]), sweep.level_swept)
+        nearby = [x.price for x in eligible if x.kind == "low"]
+        return min([sweep_low] + nearby) - buffer_pips
+    sweep_high = max(float(df["high"].iloc[sweep.sweep_index]), sweep.level_swept)
+    nearby = [x.price for x in eligible if x.kind == "high"]
+    return max([sweep_high] + nearby) + buffer_pips
 
 
-def detect_liquidity_sweep(df: pd.DataFrame, level: float, direction: Direction,
-                            start_index: int, atr_multiplier: float = 0.1,
-                            atr_period: int = 14) -> Optional[LiquiditySweep]:
-    """
-    Domain 5 sweep filter:
-    - Wick penetration >= 0.1 * ATR (volatility-scaled minimum to filter noise)
-    - Candle body closes back inside within 2 candles (5min TF)
-
-    BOS (sustained expansion): if body closes beyond and HOLDS past the 2-candle
-    window, it's intentional expansion (BOS), not a sweep/rejection.
-    """
-    atr = calculate_atr(df, period=atr_period)
-    if atr == 0:
+def detect_liquidity_sweep(
+    df: pd.DataFrame,
+    pool: LiquidityPool,
+    direction: Direction,
+    decision_index: int,
+    max_sweep_age: int = 20,
+) -> Optional[LiquiditySweep]:
+    """Select the most recent complete, causal two-forward-candle sweep."""
+    if not isinstance(pool, LiquidityPool):
+        raise TypeError("pool must be a LiquidityPool")
+    expected_kind = "high" if direction == "bearish" else "low"
+    if pool.kind != expected_kind:
+        return None
+    if isinstance(decision_index, bool) or not isinstance(decision_index, int):
+        raise ValueError("decision_index must be an integer")
+    if isinstance(max_sweep_age, bool) or not isinstance(max_sweep_age, int) or max_sweep_age < 2:
+        raise ValueError("max_sweep_age must be an integer >= 2")
+    if decision_index < 0 or decision_index >= len(df):
+        raise ValueError("decision_index is outside the dataframe")
+    if pool.confirmed_index > decision_index or pool.is_consumed:
         return None
 
-    min_penetration = atr_multiplier * atr
-    highs = df["high"].values
-    lows = df["low"].values
-    closes = df["close"].values
+    start = max(pool.confirmed_index, decision_index - max_sweep_age, 0)
+    end = decision_index - 2
+    if end < start:
+        return None
 
-    for i in range(start_index, len(df)):
-        h, l, c = highs[i], lows[i], closes[i]
-
-        if direction == "bearish":  # sweeping a high
-            penetration = h - level
-            if penetration >= min_penetration:
-                # Check 2-candle rejection window
-                for j in range(i, min(i + 3, len(df))):
-                    if closes[j] < level:
-                        return LiquiditySweep(index=i, time=df.index[i], level_swept=level, direction=direction)
-                # If body held beyond after 2 candles, it's a BOS expansion, not a sweep
-
-        else:  # sweeping a low
-            penetration = level - l
-            if penetration >= min_penetration:
-                for j in range(i, min(i + 3, len(df))):
-                    if closes[j] > level:
-                        return LiquiditySweep(index=i, time=df.index[i], level_swept=level, direction=direction)
-
+    highs = df["high"].to_numpy()
+    lows = df["low"].to_numpy()
+    closes = df["close"].to_numpy()
+    price = pool.price
+    for i in range(end, start - 1, -1):
+        if pool.confirmed_index > i:
+            continue
+        if direction == "bearish":
+            valid = (
+                highs[i] > price
+                and closes[i] <= price
+                and closes[i + 1] <= price
+                and closes[i + 2] <= price
+                and (closes[i + 1] < price or closes[i + 2] < price)
+            )
+            consumed = any(
+                highs[k] >= price
+                for k in range(pool.confirmed_index + 1, i)
+            )
+        else:
+            valid = (
+                lows[i] < price
+                and closes[i] >= price
+                and closes[i + 1] >= price
+                and closes[i + 2] >= price
+                and (closes[i + 1] > price or closes[i + 2] > price)
+            )
+            consumed = any(
+                lows[k] <= price
+                for k in range(pool.confirmed_index + 1, i)
+            )
+        if consumed:
+            pool.is_consumed = True
+            return None
+        if valid:
+            pool.is_consumed = True
+            return LiquiditySweep(
+                sweep_index=i,
+                confirmed_index=i + 2,
+                time=df.index[i],
+                pool=pool,
+                direction=direction,
+            )
     return None
 
 
 # ---------------------------------------------------------------------------
-# Structure classification: BOS / CHOCH / MSS (Domain 1 & Domain 5 specs)
+# Structure classification: external BOS / CHOCH / MSS (R3)
 # ---------------------------------------------------------------------------
 
 def _check_mss_precondition(df: pd.DataFrame, broken_swing: Swing, fvgs: list[FVG],
@@ -723,7 +1514,7 @@ def _check_mss_precondition(df: pd.DataFrame, broken_swing: Swing, fvgs: list[FV
     If neither condition is met, the structural break is classified as a
     continuation (BOS), NOT a true Market Structure Shift.
     """
-    origin_idx = broken_swing.index
+    origin_idx = broken_swing.pivot_index
 
     # 1. Check for a prior liquidity sweep at or before the reversal origin
     # Look back up to 20 candles before the origin of the reversal leg
@@ -759,130 +1550,561 @@ def _check_mss_precondition(df: pd.DataFrame, broken_swing: Swing, fvgs: list[FV
     return False, "No prior liquidity sweep or PD array tap detected before structural break"
 
 
-def analyze_market_structure(df: pd.DataFrame, swings: list[Swing], fvgs: list[FVG]) -> StructureState:
+def _external_swing_is_unbroken(
+    df: pd.DataFrame, swing: Swing, eval_index: int
+) -> bool:
+    """Return whether a candidate boundary has avoided a closing break."""
+    closes = df["close"].values
+    later = closes[swing.pivot_index + 1:eval_index + 1]
+    if swing.kind == "high":
+        return bool(np.all(later <= swing.price))
+    return bool(np.all(later >= swing.price))
+
+
+def _eligible_external_candidates(
+    df: pd.DataFrame,
+    swings: list[Swing],
+    direction: Literal["high", "low"],
+    origin_index: int,
+    eval_index: int,
+) -> list[Swing]:
+    """Return causally confirmed, unbroken LTH/LTL candidates in the interval."""
+    if direction == "high":
+        return [
+            s for s in swings
+            if s.kind == "high"
+            and s.confirmed_lth_index is not None
+            and s.confirmed_lth_index >= s.confirmed_index
+            and s.confirmed_lth_index <= eval_index
+            and origin_index <= s.pivot_index <= eval_index
+            and _external_swing_is_unbroken(df, s, eval_index)
+        ]
+    return [
+        s for s in swings
+        if s.kind == "low"
+        and s.confirmed_ltl_index is not None
+        and s.confirmed_ltl_index >= s.confirmed_index
+        and s.confirmed_ltl_index <= eval_index
+        and origin_index <= s.pivot_index <= eval_index
+        and _external_swing_is_unbroken(df, s, eval_index)
+    ]
+
+
+def _select_external_high(candidates: list[Swing]) -> Optional[Swing]:
+    if not candidates:
+        return None
+    # C2: most extreme price first; latest geometric anchor wins ties.
+    return max(candidates, key=lambda s: (s.price, s.pivot_index))
+
+
+def _select_external_low(candidates: list[Swing]) -> Optional[Swing]:
+    if not candidates:
+        return None
+    # C2: most extreme price first; latest geometric anchor wins ties.
+    return min(candidates, key=lambda s: (s.price, -s.pivot_index))
+
+
+def analyze_market_structure(
+    df: pd.DataFrame,
+    swings: list[Swing],
+    fvgs: list[FVG],
+    htf_pd_provider: Optional[HTFPDArrayProvider] = None,
+    sweeps: Sequence[LiquiditySweep] = (),
+    max_catalyst_lookback: int = 20,
+) -> StructureState:
     """
-    Single-pass structure engine implementing the confirmed Domain 1 & 5 specs.
+    Causal structure pass with independent internal and external ownership.
 
-    Internal structure pointers are CONTINUOUS: they always track the most
-    recently confirmed swing of each kind, whether or not it's ever been
-    broken. This matters -- during a sustained trend making a series of
-    lower highs (or higher lows), the relevant internal reference for CHOCH
-    is always the latest minor swing, not some older, unbroken level from
-    earlier in the trend that price never revisits.
+    External boundaries are exclusively qualified, confirmed, unbroken
+    LTH/LTL swings. External breaks start persistent-in-pass transitions:
+    both internal pointers are cleared, the broken terminus is retained as
+    the transition origin, and the opposite boundary is rebuilt only from
+    eligible higher-tier swings inside that transition interval.
 
-    External structure pointers are STICKY: they only change when their own
-    level is actually broken (BOS or MSS). When a pointer is broken it goes
-    to None and is refilled from whichever internal swing is current at
-    that moment.
-
-    MSS PRECONDITION (Domain 5): Enforces Precondition 2.1. An MSS candidate
-    (opposite external break + displacement FVG) is only confirmed if preceded
-    by a liquidity sweep or PD array tap. If not met, the event is recorded as
-    a BOS with precondition_checked=True, avoiding false trend-change flips.
+    Internal structure is rebuilt from confirmed swings strictly inside the
+    active range after each external transition. External reversal events use
+    a bounded, confirmation-time-aware catalyst search; HTF times are compared
+    in UTC and never against indices from another timeframe.
     """
     state = StructureState()
     closes = df["close"].values
+    highs = df["high"].values
+    lows = df["low"].values
     n = len(df)
 
-    swing_highs = sorted([s for s in swings if s.kind == "high"], key=lambda s: s.index)
-    swing_lows = sorted([s for s in swings if s.kind == "low"], key=lambda s: s.index)
+    swing_highs = sorted(
+        (s for s in swings if s.kind == "high"),
+        key=lambda s: (s.confirmed_index, s.pivot_index),
+    )
+    swing_lows = sorted(
+        (s for s in swings if s.kind == "low"),
+        key=lambda s: (s.confirmed_index, s.pivot_index),
+    )
 
     def leg_fvg(direction: Direction, start_index: int, end_index: int) -> Optional[FVG]:
-        for f in fvgs:
-            if f.direction == direction and start_index <= f.start_index <= end_index:
-                return f
+        for fvg in fvgs:
+            if fvg.direction == direction and start_index <= fvg.start_index <= end_index:
+                return fvg
         return None
+
+    if isinstance(max_catalyst_lookback, bool) or not isinstance(max_catalyst_lookback, int) or max_catalyst_lookback < 1:
+        raise ValueError("max_catalyst_lookback must be an integer >= 1")
+    if sweeps is None:
+        sweeps = ()
+    if not isinstance(sweeps, Sequence):
+        raise TypeError("sweeps must be a sequence of LiquiditySweep values")
+    if any(not isinstance(item, LiquiditySweep) for item in sweeps):
+        raise TypeError("sweeps may contain only LiquiditySweep values")
+
+    def utc_time(value) -> pd.Timestamp:
+        stamp = pd.Timestamp(value)
+        return stamp.tz_localize("UTC") if stamp.tzinfo is None else stamp.tz_convert("UTC")
+
+    def find_structural_origin(broken: Swing, direction: Direction, break_index: int) -> Optional[Swing]:
+        opposing_kind = "low" if direction == "bullish" else "high"
+        candidates = [
+            item for item in swings
+            if item.kind == opposing_kind
+            and broken.pivot_index <= item.pivot_index <= break_index
+            and item.confirmed_index <= break_index
+        ]
+        if not candidates:
+            return None
+        if opposing_kind == "low":
+            return min(candidates, key=lambda item: (item.price, -item.pivot_index))
+        return max(candidates, key=lambda item: (item.price, item.pivot_index))
+
+    def classify_external_break(direction: Direction, broken: Swing, i: int) -> None:
+        """Apply the R3 external BOS/MSS/CHOCH table with causal catalyst checks."""
+        fvg = leg_fvg(direction, broken.pivot_index, i)
+        break_time = utc_time(df.index[i])
+
+        # Same-direction breaks are continuation BOS events. They never reset
+        # or manufacture the established external trend.
+        if state.external_trend == direction:
+            state.events.append(StructureEvent(
+                "EXTERNAL_BOS", i, df.index[i], direction, broken, "external",
+                fvg=fvg, precondition_checked=True,
+            ))
+            return
+
+        structural_origin = find_structural_origin(broken, direction, i)
+        search_start = max(0, i - max_catalyst_lookback,
+                           structural_origin.pivot_index if structural_origin is not None else i + 1)
+        search_start_time = utc_time(df.index[search_start]) if structural_origin is not None else None
+
+        eligible_sweeps = []
+        if structural_origin is not None:
+            for item in sweeps:
+                if item.direction != direction:
+                    continue
+                if item.pool.confirmed_index > item.sweep_index:
+                    continue
+                if item.confirmed_index > i or item.sweep_index < search_start:
+                    continue
+                if item.sweep_index < structural_origin.pivot_index:
+                    continue
+                confirmed_time = utc_time(df.index[item.confirmed_index])
+                if search_start_time <= confirmed_time <= break_time:
+                    eligible_sweeps.append(item)
+        selected_sweep = max(
+            eligible_sweeps,
+            key=lambda item: (item.confirmed_index, item.sweep_index, item.pool.id),
+            default=None,
+        )
+
+        eligible_htf = []
+        if structural_origin is not None and htf_pd_provider is not None:
+            for array in getattr(htf_pd_provider, "arrays", ()):
+                if array.direction != direction or not array.has_rejected:
+                    continue
+                rejection_time = array.rejection_confirmed_time
+                if rejection_time is None or array.mss_catalyst_used:
+                    continue
+                rejection_utc = utc_time(rejection_time)
+                if not (search_start_time <= rejection_utc <= break_time):
+                    continue
+                # Evaluate validity as-of the break. A later invalidation must
+                # not erase a historically valid rejection at this decision.
+                invalidation_time = (
+                    utc_time(array.invalidation_time)
+                    if array.invalidation_time is not None else None
+                )
+                if invalidation_time is not None and invalidation_time <= break_time:
+                    continue
+                if not array.valid and invalidation_time is None:
+                    continue
+                eligible_htf.append(array)
+        selected_htf = max(
+            eligible_htf,
+            key=lambda array: utc_time(array.rejection_confirmed_time),
+            default=None,
+        )
+        sweep_confirmed_time = (
+            utc_time(df.index[selected_sweep.confirmed_index])
+            if selected_sweep is not None else None
+        )
+        htf_rejection_time = (
+            utc_time(selected_htf.rejection_confirmed_time)
+            if selected_htf is not None else None
+        )
+        if selected_sweep is not None and selected_htf is not None:
+            catalyst_ref = (
+                selected_sweep
+                if sweep_confirmed_time > htf_rejection_time
+                else selected_htf
+            )
+        else:
+            catalyst_ref = selected_sweep if selected_sweep is not None else selected_htf
+
+        # A local FVG is optional metadata, never an MSS gate (KT-008).
+        prior_atr = calculate_atr(df, 14, evaluation_index=i)
+        displacement_status, displacement_reason = check_run_displacement_quality(
+            df,
+            structural_origin.pivot_index if structural_origin is not None else broken.pivot_index,
+            i, direction, fvgs, prior_atr,
+        )
+        catalyst_exists = selected_sweep is not None or selected_htf is not None
+        if (displacement_status is DisplacementStatus.QUALIFIED
+                and structural_origin is not None and catalyst_exists):
+            claimed_htf = None
+            if selected_htf is not None and htf_pd_provider is not None:
+                # Claim only on the actual EXTERNAL_MSS transition. Re-check
+                # through the provider to enforce its permanent single-use token.
+                claimed_htf = htf_pd_provider.claim_mss_catalyst(direction, break_time)
+                if claimed_htf is None:
+                    # Another event/state change consumed the token; a sweep
+                    # can still independently qualify this event.
+                    if selected_sweep is None:
+                        state.events.append(StructureEvent(
+                            "EXTERNAL_CHOCH", i, df.index[i], direction, broken, "external",
+                            fvg=fvg, precondition_checked=True,
+                            displacement_status=displacement_status,
+                            displacement_reason=displacement_reason,
+                            structural_origin=structural_origin,
+                            htf_pd_array=selected_htf,
+                            htf_catalyst_claimed=False,
+                        ))
+                        return
+            state.events.append(StructureEvent(
+                "EXTERNAL_MSS", i, df.index[i], direction, broken, "external",
+                fvg=fvg, precondition_checked=True,
+                displacement_status=displacement_status,
+                displacement_reason=displacement_reason,
+                structural_origin=structural_origin,
+                liquidity_sweep=selected_sweep,
+                htf_pd_array=selected_htf,
+                htf_catalyst_claimed=(claimed_htf is not None),
+                catalyst_ref=(
+                    selected_sweep if claimed_htf is None
+                    else (selected_sweep if catalyst_ref is selected_sweep else claimed_htf)
+                ),
+            ))
+            state.external_trend = direction
+            return
+
+        state.events.append(StructureEvent(
+            "EXTERNAL_CHOCH", i, df.index[i], direction, broken, "external",
+            fvg=fvg, precondition_checked=True,
+            displacement_status=displacement_status,
+            displacement_reason=displacement_reason,
+            structural_origin=structural_origin,
+            liquidity_sweep=selected_sweep,
+            htf_pd_array=selected_htf,
+            catalyst_ref=catalyst_ref,
+        ))
+
+    def active_internal_range(i: int) -> Optional[tuple[float, float]]:
+        if state.transition_origin_high is not None and state.external_low is not None:
+            return (state.external_low.price, float(highs[i]))
+        if state.transition_origin_low is not None and state.external_high is not None:
+            return (float(lows[i]), state.external_high.price)
+        if state.external_high is not None and state.external_low is not None:
+            return (state.external_low.price, state.external_high.price)
+        return None
+
+    def rebuild_internal(i: int, cutoff: int) -> None:
+        """Rebuild both internal pointers from confirmed pivots inside active range."""
+        state.internal_high = None
+        state.internal_low = None
+        state.internal_rebuild_after_index = cutoff
+        bounds = active_internal_range(i)
+        if bounds is not None and bounds[0] < bounds[1]:
+            lower, upper = bounds
+            eligible_highs = [
+                s for s in swing_highs
+                if s.confirmed_index <= i and s.pivot_index > cutoff
+                and lower < s.price < upper
+                and _external_swing_is_unbroken(df, s, i)
+                and s is not state.external_high and s is not state.external_low
+            ]
+            eligible_lows = [
+                s for s in swing_lows
+                if s.confirmed_index <= i and s.pivot_index > cutoff
+                and lower < s.price < upper
+                and _external_swing_is_unbroken(df, s, i)
+                and s is not state.external_high and s is not state.external_low
+            ]
+            if eligible_highs:
+                state.internal_high = max(eligible_highs, key=lambda s: s.pivot_index)
+            if eligible_lows:
+                state.internal_low = max(eligible_lows, key=lambda s: s.pivot_index)
 
     hi_ptr = 0
     lo_ptr = 0
+    bullish_transition_high_watermark: Optional[float] = None
+    bearish_transition_low_watermark: Optional[float] = None
 
     for i in range(n):
-        while hi_ptr < len(swing_highs) and swing_highs[hi_ptr].index < i:
-            state.internal_high = swing_highs[hi_ptr]
+        # Add newly knowable internal pivots. Confirmation time, not pivot
+        # anchor time, controls when a swing enters the state machine.
+        while hi_ptr < len(swing_highs) and swing_highs[hi_ptr].confirmed_index <= i:
+            candidate = swing_highs[hi_ptr]
             hi_ptr += 1
-        while lo_ptr < len(swing_lows) and swing_lows[lo_ptr].index < i:
-            state.internal_low = swing_lows[lo_ptr]
+            cutoff = state.internal_rebuild_after_index
+            if candidate.pivot_index <= (cutoff if cutoff is not None else -1):
+                continue
+            bounds = active_internal_range(i) if state.internal_rebuild_after_index is not None else None
+            if state.internal_rebuild_after_index is not None:
+                if (bounds is None or not (bounds[0] < candidate.price < bounds[1])
+                        or not _external_swing_is_unbroken(df, candidate, i)):
+                    continue
+            state.internal_high = candidate
+
+        while lo_ptr < len(swing_lows) and swing_lows[lo_ptr].confirmed_index <= i:
+            candidate = swing_lows[lo_ptr]
             lo_ptr += 1
+            cutoff = state.internal_rebuild_after_index
+            if candidate.pivot_index <= (cutoff if cutoff is not None else -1):
+                continue
+            bounds = active_internal_range(i) if state.internal_rebuild_after_index is not None else None
+            if state.internal_rebuild_after_index is not None:
+                if (bounds is None or not (bounds[0] < candidate.price < bounds[1])
+                        or not _external_swing_is_unbroken(df, candidate, i)):
+                    continue
+            state.internal_low = candidate
 
-        if state.external_high is None and state.internal_high is not None:
-            state.external_high = state.internal_high
-        if state.external_low is None and state.internal_low is not None:
-            state.external_low = state.internal_low
+        # A pending bullish transition ends only when a post-origin LTH is
+        # confirmed and remains unbroken. Reversals take precedence.
+        if state.transition_origin_high is not None:
+            origin = state.transition_origin_high
+            if state.external_low is not None and closes[i] < state.external_low.price:
+                broken_ext_low = state.external_low
+                classify_external_break("bearish", broken_ext_low, i)
+                state.transition_origin_high = None
+                state.transition_origin_low = broken_ext_low
+                state.external_low = None
+                state.external_high = _select_external_high(
+                    _eligible_external_candidates(
+                        df, swings, "high", broken_ext_low.pivot_index, i
+                    )
+                )
+                completed = _select_external_low(
+                    _eligible_external_candidates(
+                        df, swings, "low", broken_ext_low.pivot_index + 1, i
+                    )
+                )
+                if completed is not None:
+                    state.external_low = completed
+                    state.transition_origin_low = None
+                    bearish_transition_low_watermark = None
+                state.internal_high = None
+                state.internal_low = None
+                bearish_transition_low_watermark = float(lows[i])
+                bullish_transition_high_watermark = None
+                rebuild_internal(i, broken_ext_low.pivot_index)
+                hi_ptr = next((j for j, s in enumerate(swing_highs) if s.confirmed_index > i), len(swing_highs))
+                lo_ptr = next((j for j, s in enumerate(swing_lows) if s.confirmed_index > i), len(swing_lows))
+                state.internal_trend = "bearish"
+                continue
 
-        # ---------------- upside break ----------------
+            completed_highs = [
+                s for s in swings
+                if s.kind == "high"
+                and s.confirmed_lth_index is not None
+                and s.confirmed_lth_index >= s.confirmed_index
+                and s.confirmed_lth_index <= i
+                and s.pivot_index > origin.pivot_index
+                and _external_swing_is_unbroken(df, s, i)
+            ]
+            completed = _select_external_high(completed_highs)
+            if completed is not None:
+                state.external_high = completed
+                state.transition_origin_high = None
+                bullish_transition_high_watermark = None
+                rebuild_internal(i, origin.pivot_index)
+                hi_ptr = next((j for j, s in enumerate(swing_highs) if s.confirmed_index > i), len(swing_highs))
+                lo_ptr = next((j for j, s in enumerate(swing_lows) if s.confirmed_index > i), len(swing_lows))
+                continue
+
+            # Continuation break: extend the endpoint, retain the original
+            # transition origin, and suppress duplicate external events.
+            if bullish_transition_high_watermark is not None and closes[i] > bullish_transition_high_watermark:
+                bullish_transition_high_watermark = float(highs[i])
+                state.external_low = _select_external_low(
+                    _eligible_external_candidates(
+                        df, swings, "low", origin.pivot_index, i
+                    )
+                )
+                rebuild_internal(i, origin.pivot_index)
+                hi_ptr = next((j for j, s in enumerate(swing_highs) if s.confirmed_index > i), len(swing_highs))
+                lo_ptr = next((j for j, s in enumerate(swing_lows) if s.confirmed_index > i), len(swing_lows))
+                continue
+
+        elif state.transition_origin_low is not None:
+            origin = state.transition_origin_low
+            if state.external_high is not None and closes[i] > state.external_high.price:
+                broken_ext_high = state.external_high
+                classify_external_break("bullish", broken_ext_high, i)
+                state.transition_origin_low = None
+                state.transition_origin_high = broken_ext_high
+                state.external_high = None
+                state.external_low = _select_external_low(
+                    _eligible_external_candidates(
+                        df, swings, "low", broken_ext_high.pivot_index, i
+                    )
+                )
+                completed = _select_external_high(
+                    _eligible_external_candidates(
+                        df, swings, "high", broken_ext_high.pivot_index + 1, i
+                    )
+                )
+                if completed is not None:
+                    state.external_high = completed
+                    state.transition_origin_high = None
+                    bullish_transition_high_watermark = None
+                state.internal_high = None
+                state.internal_low = None
+                bullish_transition_high_watermark = float(highs[i])
+                bearish_transition_low_watermark = None
+                rebuild_internal(i, broken_ext_high.pivot_index)
+                hi_ptr = next((j for j, s in enumerate(swing_highs) if s.confirmed_index > i), len(swing_highs))
+                lo_ptr = next((j for j, s in enumerate(swing_lows) if s.confirmed_index > i), len(swing_lows))
+                state.internal_trend = "bullish"
+                continue
+
+            completed_lows = [
+                s for s in swings
+                if s.kind == "low"
+                and s.confirmed_ltl_index is not None
+                and s.confirmed_ltl_index >= s.confirmed_index
+                and s.confirmed_ltl_index <= i
+                and s.pivot_index > origin.pivot_index
+                and _external_swing_is_unbroken(df, s, i)
+            ]
+            completed = _select_external_low(completed_lows)
+            if completed is not None:
+                state.external_low = completed
+                state.transition_origin_low = None
+                bearish_transition_low_watermark = None
+                rebuild_internal(i, origin.pivot_index)
+                hi_ptr = next((j for j, s in enumerate(swing_highs) if s.confirmed_index > i), len(swing_highs))
+                lo_ptr = next((j for j, s in enumerate(swing_lows) if s.confirmed_index > i), len(swing_lows))
+                continue
+
+            if bearish_transition_low_watermark is not None and closes[i] < bearish_transition_low_watermark:
+                bearish_transition_low_watermark = float(lows[i])
+                state.external_high = _select_external_high(
+                    _eligible_external_candidates(
+                        df, swings, "high", origin.pivot_index, i
+                    )
+                )
+                rebuild_internal(i, origin.pivot_index)
+                hi_ptr = next((j for j, s in enumerate(swing_highs) if s.confirmed_index > i), len(swing_highs))
+                lo_ptr = next((j for j, s in enumerate(swing_lows) if s.confirmed_index > i), len(swing_lows))
+                continue
+
+        else:
+            # Cold-start and normal-state initialization: higher-tier,
+            # causally confirmed, unbroken swings only.
+            if state.external_high is None:
+                state.external_high = _select_external_high(
+                    _eligible_external_candidates(df, swings, "high", 0, i)
+                )
+            if state.external_low is None:
+                state.external_low = _select_external_low(
+                    _eligible_external_candidates(df, swings, "low", 0, i)
+                )
+
+            # External breaks are checked independently of internal pointers.
+            if state.external_high is not None and closes[i] > state.external_high.price:
+                broken = state.external_high
+                classify_external_break("bullish", broken, i)
+                state.external_high = None
+                state.internal_high = None
+                state.internal_low = None
+                state.transition_origin_high = broken
+                state.transition_origin_low = None
+                bullish_transition_high_watermark = float(highs[i])
+                bearish_transition_low_watermark = None
+                state.external_low = _select_external_low(
+                    _eligible_external_candidates(
+                        df, swings, "low", broken.pivot_index, i
+                    )
+                )
+                completed = _select_external_high(
+                    _eligible_external_candidates(
+                        df, swings, "high", broken.pivot_index + 1, i
+                    )
+                )
+                if completed is not None:
+                    state.external_high = completed
+                    state.transition_origin_high = None
+                    bullish_transition_high_watermark = None
+                rebuild_internal(i, broken.pivot_index)
+                hi_ptr = next((j for j, s in enumerate(swing_highs) if s.confirmed_index > i), len(swing_highs))
+                lo_ptr = next((j for j, s in enumerate(swing_lows) if s.confirmed_index > i), len(swing_lows))
+                state.internal_trend = "bullish"
+                continue
+
+            if state.external_low is not None and closes[i] < state.external_low.price:
+                broken = state.external_low
+                classify_external_break("bearish", broken, i)
+                state.external_low = None
+                state.internal_high = None
+                state.internal_low = None
+                state.transition_origin_low = broken
+                state.transition_origin_high = None
+                bearish_transition_low_watermark = float(lows[i])
+                bullish_transition_high_watermark = None
+                state.external_high = _select_external_high(
+                    _eligible_external_candidates(
+                        df, swings, "high", broken.pivot_index, i
+                    )
+                )
+                completed = _select_external_low(
+                    _eligible_external_candidates(
+                        df, swings, "low", broken.pivot_index + 1, i
+                    )
+                )
+                if completed is not None:
+                    state.external_low = completed
+                    state.transition_origin_low = None
+                    bearish_transition_low_watermark = None
+                rebuild_internal(i, broken.pivot_index)
+                hi_ptr = next((j for j, s in enumerate(swing_highs) if s.confirmed_index > i), len(swing_highs))
+                lo_ptr = next((j for j, s in enumerate(swing_lows) if s.confirmed_index > i), len(swing_lows))
+                state.internal_trend = "bearish"
+                continue
+
+        # Internal breaks remain distinct unless an external break above
+        # already consumed the same directional move.
         if state.internal_high is not None and closes[i] > state.internal_high.price:
             broken = state.internal_high
-            breaks_external = state.external_high is not None and closes[i] > state.external_high.price
-
-            if breaks_external:
-                fvg = leg_fvg("bullish", broken.index, i)
-                is_potential_mss = fvg is not None and state.external_trend == "bearish"
-
-                if is_potential_mss:
-                    precond_met, _ = _check_mss_precondition(df, state.external_high, fvgs, "bullish", i)
-                    if precond_met:
-                        state.events.append(StructureEvent(
-                            "MSS", i, df.index[i], "bullish", state.external_high, "external",
-                            fvg=fvg, precondition_checked=True,
-                        ))
-                        state.external_trend = "bullish"
-                        state.external_low = state.internal_low
-                    else:
-                        # Precondition failed: downgrade to BOS, trend remains bearish
-                        state.events.append(StructureEvent(
-                            "BOS", i, df.index[i], "bullish", state.external_high, "external",
-                            fvg=fvg, precondition_checked=True,
-                        ))
-                else:
-                    state.events.append(StructureEvent(
-                        "BOS", i, df.index[i], "bullish", state.external_high, "external",
-                        precondition_checked=True,
-                    ))
-                    state.external_trend = "bullish"
-                state.external_high = None
-            else:
-                kind = "CHOCH" if state.internal_trend == "bearish" else "BOS"
-                state.events.append(StructureEvent(kind, i, df.index[i], "bullish", broken, "internal",
-                                                   precondition_checked=True))
-
+            kind = "CHOCH" if state.internal_trend == "bearish" else "BOS"
+            state.events.append(StructureEvent(
+                kind, i, df.index[i], "bullish", broken, "internal",
+                precondition_checked=True,
+            ))
             state.internal_trend = "bullish"
             state.internal_high = None
-
-        # ---------------- downside break ----------------
-        if state.internal_low is not None and closes[i] < state.internal_low.price:
+        elif state.internal_low is not None and closes[i] < state.internal_low.price:
             broken = state.internal_low
-            breaks_external = state.external_low is not None and closes[i] < state.external_low.price
-
-            if breaks_external:
-                fvg = leg_fvg("bearish", broken.index, i)
-                is_potential_mss = fvg is not None and state.external_trend == "bullish"
-
-                if is_potential_mss:
-                    precond_met, _ = _check_mss_precondition(df, state.external_low, fvgs, "bearish", i)
-                    if precond_met:
-                        state.events.append(StructureEvent(
-                            "MSS", i, df.index[i], "bearish", state.external_low, "external",
-                            fvg=fvg, precondition_checked=True,
-                        ))
-                        state.external_trend = "bearish"
-                        state.external_high = state.internal_high
-                    else:
-                        state.events.append(StructureEvent(
-                            "BOS", i, df.index[i], "bearish", state.external_low, "external",
-                            fvg=fvg, precondition_checked=True,
-                        ))
-                else:
-                    state.events.append(StructureEvent(
-                        "BOS", i, df.index[i], "bearish", state.external_low, "external",
-                        precondition_checked=True,
-                    ))
-                    state.external_trend = "bearish"
-                state.external_low = None
-            else:
-                kind = "CHOCH" if state.internal_trend == "bullish" else "BOS"
-                state.events.append(StructureEvent(kind, i, df.index[i], "bearish", broken, "internal",
-                                                   precondition_checked=True))
-
+            kind = "CHOCH" if state.internal_trend == "bullish" else "BOS"
+            state.events.append(StructureEvent(
+                kind, i, df.index[i], "bearish", broken, "internal",
+                precondition_checked=True,
+            ))
             state.internal_trend = "bearish"
             state.internal_low = None
 
@@ -1041,7 +2263,8 @@ def _find_inversion_fvg(df: pd.DataFrame, fvgs: list[FVG], event: CISDEvent,
 
 def identify_order_blocks_from_cisd(df: pd.DataFrame, cisd_events: list[CISDEvent],
                                      fvgs: list[FVG], swings: Optional[list[Swing]] = None,
-                                     equal_tolerance_pips: float = 0.0005) -> list[OrderBlock]:
+                                     equal_tolerance_pips: float = 0.0005,
+                                     decision_index: Optional[int] = None) -> list[OrderBlock]:
     """
     Builds and validates Order Blocks per the Domain 2 spec: the OB candle
     is always the run's first candle (the CISD reference candle) from the
@@ -1061,9 +2284,15 @@ def identify_order_blocks_from_cisd(df: pd.DataFrame, cisd_events: list[CISDEven
     lows = df["low"].values
     closes = df["close"].values
     n = len(df)
+    cutoff = n - 1 if decision_index is None else decision_index
+    if (isinstance(cutoff, bool) or not isinstance(cutoff, int)
+            or cutoff < 0 or cutoff >= n):
+        raise ValueError("decision_index must be an in-range integer")
     blocks = []
 
     for event in cisd_events:
+        if event.index > cutoff:
+            continue
         ob_index = event.run_start_index
         ob_direction = event.direction  # bullish CISD -> bullish (buy) OB, etc.
         ob_high = highs[ob_index]
@@ -1077,7 +2306,13 @@ def identify_order_blocks_from_cisd(df: pd.DataFrame, cisd_events: list[CISDEven
         is_trap = False
         trap_reason = ""
         if swings:
-            eq_clusters = detect_equal_levels(swings, tolerance_pips=equal_tolerance_pips)
+            eligible_trap_swings = [
+                swing for swing in swings
+                if swing.confirmed_index <= event.index
+            ]
+            eq_clusters = detect_equal_levels(
+                eligible_trap_swings, tolerance_pips=equal_tolerance_pips
+            )
             for c in eq_clusters:
                 if ob_direction == "bullish" and c["kind"] == "low":
                     diff = ob_low - c["price"]
@@ -1096,7 +2331,9 @@ def identify_order_blocks_from_cisd(df: pd.DataFrame, cisd_events: list[CISDEven
         # (run_start_index -> confirming candle), on the OB's own direction
         fvg = None
         for f in fvgs:
-            if f.direction == ob_direction and event.run_start_index <= f.start_index <= event.index:
+            if (f.direction == ob_direction
+                    and event.run_start_index <= f.start_index
+                    and f.end_index <= event.index):
                 fvg = f
                 break
 
@@ -1119,7 +2356,7 @@ def identify_order_blocks_from_cisd(df: pd.DataFrame, cisd_events: list[CISDEven
         )
 
         # --- scan forward for mitigation and 50%-threshold invalidation ---
-        for j in range(event.index + 1, n):
+        for j in range(event.index + 1, cutoff + 1):
             touched = lows[j] <= ob_high and highs[j] >= ob_low
             if touched and not ob.mitigated:
                 ob.mitigated = True
@@ -1140,74 +2377,183 @@ def identify_order_blocks_from_cisd(df: pd.DataFrame, cisd_events: list[CISDEven
 
 
 # ---------------------------------------------------------------------------
-# Higher-Timeframe PD-Array Validation (Domain 4)
+# Unified typed HTF PD-array provider (Domain 4 / KT-004)
 # ---------------------------------------------------------------------------
 
-def build_htf_pd_matrix(h4_fvgs: list[FVG], daily_fvgs: list[FVG]) -> list[HTFPDArray]:
-    """
-    Domain 4: Constructs the HTF PD array matrix.
+def classify_order_block_inversions(
+    df: pd.DataFrame,
+    order_blocks: list[OrderBlock],
+    swings: list[Swing],
+) -> tuple[list[BreakerBlock], list[MitigationBlock]]:
+    """Classify distal-edge OB inversions using Decision 4's CISD-run linkage."""
+    breakers: list[BreakerBlock] = []
+    mitigations: list[MitigationBlock] = []
 
-    Primary matrix: 4H and Daily FVGs
-    Secondary: HTF Order Blocks + iFVGs (to be added)
+    for ob in order_blocks:
+        event = ob.cisd_event
+        if event is None:
+            continue
+        # An OB becomes an inverted array only on a close through its distal edge.
+        inversion_index = None
+        for i in range(event.index + 1, len(df)):
+            close = float(df["close"].iloc[i])
+            breached = close < ob.low if ob.direction == "bullish" else close > ob.high
+            if breached:
+                inversion_index = i
+                break
+        if inversion_index is None:
+            continue
 
-    Excludes: breakers, volume imbalances (per your spec)
-    """
-    matrix = []
+        required_kind = "high" if ob.direction == "bearish" else "low"
+        run_start = event.run_start_index
+        origin_candidates = [
+            swing for swing in swings
+            if swing.kind == required_kind
+            and run_start <= swing.pivot_index <= event.index
+            and swing.confirmed_index <= event.index
+        ]
+        origin_swing = max(origin_candidates, key=lambda s: s.pivot_index) if origin_candidates else None
+        valid_breaker = False
+        selected_sweep = None
 
-    # Primary: 4H FVGs
-    for fvg in h4_fvgs:
-        if not fvg.filled:
-            matrix.append(HTFPDArray.from_fvg(fvg, "4h"))
+        if origin_swing is not None:
+            prior_opposing = [
+                swing for swing in swings
+                if swing.kind != origin_swing.kind
+                and swing.pivot_index < origin_swing.pivot_index
+                and swing.confirmed_index <= origin_swing.confirmed_index
+            ]
+            prior_opposing_swing = (
+                max(prior_opposing, key=lambda s: s.pivot_index)
+                if prior_opposing else None
+            )
 
-    # Primary: Daily FVGs
-    for fvg in daily_fvgs:
-        if not fvg.filled:
-            matrix.append(HTFPDArray.from_fvg(fvg, "daily"))
+            if prior_opposing_swing is not None:
+                pool_kind = "low" if ob.direction == "bullish" else "high"
+                sweep_candidates = [
+                    swing for swing in swings
+                    if swing.kind == pool_kind
+                    and swing.pivot_index < ob.candle_index
+                    and swing.confirmed_index <= ob.candle_index
+                ]
+                candidate_sweeps = []
+                # Decision 4 uses the full structural leg interval; do not
+                # inherit the ordinary 20-candle strategy sweep-age setting.
+                decision_for_sweep = ob.index + 2
+                if decision_for_sweep < len(df):
+                    for pool_swing in sweep_candidates:
+                        pool = LiquidityPool(
+                            id=f"decision4:{pool_kind}:{pool_swing.pivot_index}:{pool_swing.confirmed_index}",
+                            price=float(pool_swing.price),
+                            kind=pool_kind,
+                            confirmed_index=pool_swing.confirmed_index,
+                        )
+                        # Replay candidate candles chronologically. This lets the
+                        # first wick touch be recognized as the sweep itself instead
+                        # of being mistaken for an earlier mitigation while testing
+                        # a later candidate.
+                        for candidate_index in range(pool.confirmed_index, ob.index + 1):
+                            sweep = detect_liquidity_sweep(
+                                df, pool, ob.direction,
+                                decision_index=candidate_index + 2,
+                                max_sweep_age=2,
+                            )
+                            if sweep is not None:
+                                candidate_sweeps.append(sweep)
+                                break
+                            if pool.is_consumed:
+                                break
 
-    return matrix
+                candidate_sweeps.sort(
+                    key=lambda item: (
+                        item.sweep_index, item.confirmed_index, item.pool.id
+                    ),
+                    reverse=True,
+                )
+                for sweep in candidate_sweeps:
+                    no_intervening_same_side = not any(
+                        swing.kind == origin_swing.kind
+                        and swing.confirmed_index <= inversion_index
+                        and sweep.sweep_index < swing.pivot_index < origin_swing.pivot_index
+                        for swing in swings
+                    )
+                    if (
+                        prior_opposing_swing.pivot_index <= sweep.sweep_index <= ob.candle_index
+                        and no_intervening_same_side
+                        and sweep.confirmed_index <= inversion_index
+                        and sweep.pool.confirmed_index <= sweep.sweep_index
+                    ):
+                        valid_breaker = True
+                        selected_sweep = sweep
+                        break
+
+        if valid_breaker and origin_swing is not None and selected_sweep is not None:
+            breakers.append(BreakerBlock(
+                source_ob=ob, inversion_index=inversion_index,
+                origin_swing=origin_swing, sweep=selected_sweep,
+            ))
+        else:
+            mitigations.append(MitigationBlock(
+                source_ob=ob, inversion_index=inversion_index,
+            ))
+
+    return breakers, mitigations
 
 
-def validate_ob_htf_context(ob: OrderBlock, htf_fvgs: list[FVG],
-                            htf_dealing_range: Optional[DealingRange],
-                            tolerance_pips: float = 0.0010) -> bool:
-    """
-    Domain 4 spec: Validates an entry Order Block against HTF context.
-    An ICT Order Block has highest probability when formed within or reacting
-    to a higher-timeframe PD array (confluence across timeframes).
+def build_htf_pd_array_provider(
+    timeframes: dict[str, tuple[pd.DataFrame, list[FVG]]],
+) -> HTFPDArrayProvider:
+    """Build and causally evaluate typed FVG/OB/BB/MB arrays for each HTF."""
+    provider = HTFPDArrayProvider()
+    for timeframe, (df, fvgs) in timeframes.items():
+        if df.empty:
+            continue
+        swings = detect_swings(df, fvgs)
+        for fvg in fvgs:
+            provider.add(HTFPDArray.from_fvg(
+                fvg, timeframe, formed_time=df.index[fvg.end_index]
+            ))
 
-    - Bullish OB: must sit in the discount side of the HTF dealing range
-      AND align with or follow a tap into an HTF bullish FVG.
-    - Bearish OB: must sit in the premium side of the HTF dealing range
-      AND align with or follow a tap into an HTF bearish FVG.
+        events = detect_cisd_events(df, fvgs=fvgs)
+        order_blocks = identify_order_blocks_from_cisd(
+            df, events, fvgs, swings=swings
+        )
+        breakers, mitigations = classify_order_block_inversions(
+            df, order_blocks, swings
+        )
 
-    Sets `ob.htf_context_checked = True` and returns True/False.
-    """
-    ob.htf_context_checked = True
+        source_ob_arrays = []
+        for ob in order_blocks:
+            # Trap and FVG/rapid-path eligibility are known at CISD confirmation.
+            # Do not drop an OB because a later candle invalidated it: retain
+            # that lifecycle timestamp so earlier decision points remain valid.
+            if ob.is_trap or (ob.fvg_checked and ob.fvg is None and ob.ifvg is None):
+                continue
+            array = HTFPDArray.from_order_block(
+                ob, timeframe, formed_time=df.index[ob.confirmed_index]
+            )
+            provider.add(array)
+            source_ob_arrays.append((array, ob))
 
-    # Check 1: Dealing range premium/discount alignment
-    if htf_dealing_range:
-        midpoint = htf_dealing_range.midpoint
-        if ob.direction == "bullish" and ob.low > midpoint:
-            # Bullish setup in HTF premium is low-probability
-            return False
-        elif ob.direction == "bearish" and ob.high < midpoint:
-            # Bearish setup in HTF discount is low-probability
-            return False
+        for block in breakers:
+            provider.add(HTFPDArray.from_breaker(
+                block, timeframe, formed_time=df.index[block.inversion_index]
+            ))
+        for block in mitigations:
+            provider.add(HTFPDArray.from_mitigation(
+                block, timeframe, formed_time=df.index[block.inversion_index]
+            ))
 
-    # Check 2: HTF FVG proximity / reaction
-    # The OB zone should overlap with or be near an HTF FVG of the same direction
-    matching_fvgs = [f for f in htf_fvgs if f.direction == ob.direction]
-    if not matching_fvgs:
-        # If no HTF FVGs exist, allow if dealing range was favorable
-        return htf_dealing_range is not None
-
-    for f in matching_fvgs:
-        # Check for overlap or close proximity
-        zone_top = max(ob.high, f.top)
-        zone_bottom = min(ob.low, f.bottom)
-        # If they overlap or are within tolerance:
-        if (ob.low <= f.top + tolerance_pips) and (ob.high >= f.bottom - tolerance_pips):
-            return True
-
-    return False
+        provider.update_timeframe(timeframe, df, len(df) - 1)
+        for array, ob in source_ob_arrays:
+            if ob.invalidated_index is None:
+                continue
+            source_time = df.index[ob.invalidated_index]
+            if (array.invalidation_time is None
+                    or source_time < array.invalidation_time):
+                array.invalidated = True
+                array.valid = False
+                array.invalidation_index = ob.invalidated_index
+                array.invalidation_time = source_time
+    return provider
 

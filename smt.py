@@ -1,16 +1,8 @@
-"""
-smt.py
-SMT (Smart Money Technique) divergence check between EURUSD, GBPUSD, and DXY.
+"""Causal UTC SMT divergence comparison between correlated instruments."""
 
-Checked at the liquidity-sweep step: when one pair sweeps a high/low, do the
-correlated instruments confirm (also sweep / make a new extreme) or diverge
-(fail to reach an equal high/low)? DXY is inversely correlated, so its
-divergence logic is flipped relative to EURUSD/GBPUSD.
-"""
-
-import pandas as pd
 from dataclasses import dataclass
 from typing import Literal
+import pandas as pd
 from ict_engine import Swing
 
 Direction = Literal["bullish", "bearish"]
@@ -22,63 +14,111 @@ class SMTResult:
     detail: str
 
 
-def _recent_extreme(df: pd.DataFrame, swings: list[Swing], kind: str, before_index: int, lookback_swings: int = 3):
-    candidates = [s for s in swings if s.kind == kind and s.index < before_index]
+def _utc_timestamp(value) -> pd.Timestamp:
+    ts = pd.Timestamp(value)
+    return ts.tz_localize("UTC") if ts.tzinfo is None else ts.tz_convert("UTC")
+
+
+def _eligible_swings(swings, kind, decision_time, lookback):
+    start = decision_time - lookback
+    return [
+        swing for swing in swings
+        if swing.kind == kind
+        and _utc_timestamp(swing.confirmed_time) <= decision_time
+        and start <= _utc_timestamp(swing.pivot_time) <= decision_time
+    ]
+
+
+def _pair_reference(primary, reference_candidates, used, tolerance):
+    candidates = [
+        swing for swing in reference_candidates
+        if id(swing) not in used
+        and abs(_utc_timestamp(primary.pivot_time) - _utc_timestamp(swing.pivot_time)) <= tolerance
+    ]
     if not candidates:
         return None
-    candidates = candidates[-lookback_swings:]
-    return max(candidates, key=lambda s: s.price) if kind == "high" else min(candidates, key=lambda s: s.price)
+    chosen = min(candidates, key=lambda swing: (
+        abs(_utc_timestamp(primary.pivot_time) - _utc_timestamp(swing.pivot_time)),
+        -swing.price if swing.kind == "high" else swing.price,
+        -_utc_timestamp(swing.pivot_time).timestamp(),
+    ))
+    used.add(id(chosen))
+    return chosen
 
 
 def check_smt_divergence(
     primary_symbol: str,
     primary_df: pd.DataFrame,
     primary_swings: list[Swing],
-    sweep_index: int,
+    decision_time,
     sweep_direction: Direction,
     other_symbol: str,
     other_df: pd.DataFrame,
     other_swings: list[Swing],
     is_dxy: bool = False,
+    smt_lookback_duration: pd.Timedelta = pd.Timedelta(minutes=300),
+    smt_pivot_tolerance: pd.Timedelta = pd.Timedelta(minutes=30),
 ) -> SMTResult:
-    """
-    sweep_direction "bearish" = primary swept a HIGH (expecting reversal down)
-    sweep_direction "bullish" = primary swept a LOW (expecting reversal up)
+    """Evaluate two confirmed primary swings against distinct UTC-aligned twins."""
+    if not isinstance(smt_lookback_duration, pd.Timedelta) or smt_lookback_duration <= pd.Timedelta(0):
+        raise ValueError("smt_lookback_duration must be a positive pandas Timedelta")
+    if not isinstance(smt_pivot_tolerance, pd.Timedelta) or smt_pivot_tolerance < pd.Timedelta(0):
+        raise ValueError("smt_pivot_tolerance must be a non-negative pandas Timedelta")
 
-    For EURUSD vs GBPUSD (same correlation): divergence = the other pair does
-    NOT make an equal/new extreme at the same time -> confirms SMT.
+    decision = _utc_timestamp(decision_time)
+    primary_kind = "high" if sweep_direction == "bearish" else "low"
+    reference_kind = ("low" if primary_kind == "high" else "high") if is_dxy else primary_kind
 
-    For DXY (inverse correlation): if primary swept a high (bearish setup),
-    DXY should be making a LOW at the same time. If DXY fails to make a new
-    low (i.e. holds higher), that confirms SMT alignment with the primary's
-    bearish reversal.
-    """
-    kind = "high" if sweep_direction == "bearish" else "low"
-    other_kind = kind
-    if is_dxy:
-        # inverse instrument: primary sweeping a high (bearish) pairs with
-        # DXY expected to sweep/hold a low
-        other_kind = "low" if kind == "high" else "high"
+    primary_candidates = _eligible_swings(
+        primary_swings, primary_kind, decision, smt_lookback_duration
+    )
+    primary_candidates.sort(key=lambda swing: (
+        _utc_timestamp(swing.pivot_time), _utc_timestamp(swing.confirmed_time)
+    ))
+    if len(primary_candidates) < 2:
+        return SMTResult(False, "Insufficient confirmed primary swings inside the UTC lookback")
+    s1_primary, s2_primary = primary_candidates[-2], primary_candidates[-1]
+    if not (_utc_timestamp(s1_primary.pivot_time) < _utc_timestamp(s2_primary.pivot_time)):
+        return SMTResult(False, "Primary swings are not chronologically ordered")
 
-    # find the swing on primary that was swept
-    primary_extreme = _recent_extreme(primary_df, primary_swings, kind, sweep_index)
-    other_extreme = _recent_extreme(other_df, other_swings, other_kind, sweep_index)
+    reference_candidates = _eligible_swings(
+        other_swings, reference_kind, decision, smt_lookback_duration
+    )
+    used = set()
+    s1_reference = _pair_reference(
+        s1_primary, reference_candidates, used, smt_pivot_tolerance
+    )
+    if s1_reference is None:
+        return SMTResult(False, "No eligible UTC-aligned reference twin for S1")
+    s2_reference = _pair_reference(
+        s2_primary, reference_candidates, used, smt_pivot_tolerance
+    )
+    if s2_reference is None:
+        return SMTResult(False, "No distinct eligible UTC-aligned reference twin for S2")
+    if not (_utc_timestamp(s1_reference.pivot_time) < _utc_timestamp(s2_reference.pivot_time)):
+        return SMTResult(False, "Reference twins violate chronological order; no valid SMT pair")
 
-    if primary_extreme is None or other_extreme is None:
-        return SMTResult(confirmed=False, detail="Insufficient swing data to compare")
+    primary_made_extreme = (
+        s2_primary.price > s1_primary.price
+        if primary_kind == "high"
+        else s2_primary.price < s1_primary.price
+    )
+    reference_made_extreme = (
+        s2_reference.price < s1_reference.price
+        if reference_kind == "low"
+        else s2_reference.price > s1_reference.price
+    ) if is_dxy else (
+        s2_reference.price > s1_reference.price
+        if reference_kind == "high"
+        else s2_reference.price < s1_reference.price
+    )
 
-    # Did the "other" instrument fail to reach/break its corresponding extreme
-    # around the same time window? That failure = divergence = SMT confirmed.
-    window = other_df.loc[other_df.index >= primary_df.index[sweep_index - 5] if sweep_index >= 5 else other_df.index[0]]
-    if other_kind == "high":
-        other_reached = window["high"].max() >= other_extreme.price
-    else:
-        other_reached = window["low"].min() <= other_extreme.price
-
-    confirmed = not other_reached
+    confirmed = bool(primary_made_extreme and not reference_made_extreme)
     detail = (
-        f"{primary_symbol} swept {kind} while {other_symbol} "
-        f"{'also reached' if other_reached else 'failed to reach'} its corresponding {other_kind} "
-        f"-> SMT {'NOT confirmed (no divergence)' if other_reached else 'CONFIRMED (divergence present)'}"
+        f"{primary_symbol} {primary_kind} sequence "
+        f"{'made a new extreme' if primary_made_extreme else 'did not make a new extreme'}; "
+        f"{other_symbol} paired {reference_kind} sequence "
+        f"{'also made its expected extreme' if reference_made_extreme else 'failed to make its expected extreme'} "
+        f"-> SMT {'CONFIRMED' if confirmed else 'not confirmed'}"
     )
     return SMTResult(confirmed=confirmed, detail=detail)

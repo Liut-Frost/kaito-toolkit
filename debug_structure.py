@@ -38,10 +38,13 @@ def main():
     interval = config["timeframes"][tf_label]
     df = client.get_candles(symbol, interval, outputsize=150)
 
-    swings = ict.detect_swings(df)
     fvgs = ict.detect_fvgs(df)
+    swings = ict.detect_swings(df, fvgs)
     ict.mark_filled_fvgs(fvgs, df)
-    state = ict.analyze_market_structure(df, swings, fvgs)
+    pd_provider = ict.build_htf_pd_array_provider({tf_label: (df, fvgs)})
+    state = ict.analyze_market_structure(
+        df, swings, fvgs, htf_pd_provider=pd_provider
+    )
 
     print(f"\n=== Last 20 raw candles: {symbol_label} [{tf_label} = {interval}] ===")
     print(df.tail(20).to_string())
@@ -50,13 +53,13 @@ def main():
     for s in swings[-15:]:
         print(f"{s.kind:5s} | idx={s.index:4d} | {df.index[s.index]} | {s.price:.5f}")
 
-    print(f"\n=== Structure events -- BOS / CHOCH / MSS (last 15 of {len(state.events)}) ===")
+    print(f"\n=== Structure events -- External BOS / CHOCH / MSS + Internal BOS / CHOCH (last 15 of {len(state.events)}) ===")
     for e in state.events[-15:]:
         fvg_note = ""
         if e.fvg:
             fvg_note = f" | fvg=[{e.fvg.bottom:.5f}-{e.fvg.top:.5f}]"
-        precond_note = " (precondition NOT checked -- see analyze_market_structure docstring)" if e.kind == "MSS" else ""
-        print(f"{e.kind:6s} | scope={e.scope:8s} | {e.direction:7s} | idx={e.index:4d} | "
+        precond_note = "" if e.precondition_checked else " (precondition not checked)"
+        print(f"{e.kind:14s} | scope={e.scope:8s} | {e.direction:7s} | idx={e.index:4d} | "
               f"{e.time} | broke {e.broken_swing.kind}@{e.broken_swing.price:.5f}"
               f"{fvg_note}{precond_note}")
 

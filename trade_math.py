@@ -1,8 +1,9 @@
 """
 trade_math.py
-SL = beyond the Order Block.
-TP = nearest draw on liquidity on the 4H timeframe.
-Setups under 1:3 RR are discarded.
+
+The legacy order-block stop and 4H swing target are quarantined.
+They are not the canonical sweep-extreme protective stop, and this
+module does not authorize an executable plan.
 """
 
 from dataclasses import dataclass
@@ -12,13 +13,15 @@ from ict_engine import OrderBlock, Swing
 
 Direction = Literal["bullish", "bearish"]
 
+LEGACY_PLAN_QUARANTINED = "legacy_plan_quarantined"
+
 
 @dataclass
 class TradePlan:
     direction: Direction
     entry: float
-    stop_loss: float
-    take_profit: float
+    stop_loss: Optional[float]
+    take_profit: Optional[float]
     rr: float
     valid: bool
     reason: str = ""
@@ -26,11 +29,7 @@ class TradePlan:
 
 def nearest_4h_liquidity_target(h4_df: pd.DataFrame, h4_swings: list[Swing],
                                  direction: Direction, entry_price: float) -> Optional[float]:
-    """
-    TP = nearest 4H liquidity draw in the direction of the trade.
-    Bullish trade -> nearest untaken swing HIGH above entry.
-    Bearish trade -> nearest untaken swing LOW below entry.
-    """
+    """Legacy 4H swing quote. This is not the canonical 1:3 target and not an order."""
     kind = "high" if direction == "bullish" else "low"
     candidates = [s for s in h4_swings if s.kind == kind]
 
@@ -44,32 +43,20 @@ def nearest_4h_liquidity_target(h4_df: pd.DataFrame, h4_swings: list[Swing],
 
 def build_trade_plan(order_block: OrderBlock, entry_price: float,
                       h4_df: pd.DataFrame, h4_swings: list[Swing],
-                      min_rr: float = 3.0, sl_buffer_pips: float = 0.0004) -> TradePlan:
+                      min_rr: float = 3.0, sl_buffer_pips: Optional[float] = None) -> TradePlan:
+    """Return a non-executable plan.
+
+    The previous body priced a stop beyond the order block and a 4H swing
+    target. That is not the sweep-extreme rule and it bypassed the gateway.
+    Safe migration would replace those semantics, so the route is closed.
     """
-    sl_buffer_pips default was widened from 0.0002 to 0.0004 to account for
-    cross-provider forex data variance -- your data feed (TwelveData) won't
-    have identical wicks to your own broker/chart, so a small extra buffer
-    beyond the OB avoids getting stopped out by a discrepancy that isn't a
-    real structural break, just a quoting difference between providers.
-    """
-    direction = order_block.direction
-
-    if direction == "bullish":
-        stop_loss = order_block.low - sl_buffer_pips
-    else:
-        stop_loss = order_block.high + sl_buffer_pips
-
-    take_profit = nearest_4h_liquidity_target(h4_df, h4_swings, direction, entry_price)
-
-    if take_profit is None:
-        return TradePlan(direction, entry_price, stop_loss, 0.0, 0.0, False,
-                          "No 4H liquidity target found")
-
-    risk = abs(entry_price - stop_loss)
-    reward = abs(take_profit - entry_price)
-    rr = reward / risk if risk > 0 else 0.0
-
-    valid = rr >= min_rr
-    reason = "" if valid else f"RR {rr:.2f} below minimum {min_rr}"
-
-    return TradePlan(direction, entry_price, stop_loss, take_profit, rr, valid, reason)
+    del h4_df, h4_swings, min_rr, sl_buffer_pips
+    return TradePlan(
+        order_block.direction,
+        entry_price,
+        None,
+        None,
+        0.0,
+        False,
+        LEGACY_PLAN_QUARANTINED,
+    )

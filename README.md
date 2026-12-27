@@ -1,86 +1,50 @@
 # Kaito Toolkit
 
-> Institutional ICT/SMC Trading Automation & Analysis Toolkit.
+Kaito Toolkit is the research and engineering workspace for an evidence-driven trading system. The approved methodology is documented separately from implementation. Code is not strategy authority.
 
-Kaito Toolkit is an end-to-end framework implementing Inner Circle Trader (ICT) / Smart Money Concepts (SMC) for Forex and Indices. The project originated as modular Pine Script indicators and evolved into a full Python algorithmic trading engine with Telegram alerting for manual execution.
+## Current project status
 
----
+- **Canonical strategy authority:** [Kaito Baseline Specification](strategy/KAITO_BASELINE_SPEC.md) and its [traceability register](strategy/TRACEABILITY.md).
+- **Learning direction:** [Kaito Learning & Research Engine](architecture/LEARNING_RESEARCH_ENGINE.md). Phase 1 is reproducible competence within the approved ICT/SMC methodology. Broader strategy discovery is a later gate, not current scope.
+- **Historical evidence:** [Historical Evidence Inventory](architecture/HISTORICAL_EVIDENCE_INVENTORY.md).
+- **January 3 EURUSD/DXY case:** [SMT case addendum](architecture/SMT_CASE_JAN03_EURUSD_DXY_ADDENDUM_2026-12-27.md).
 
-## Architecture & Roadmap
+## Important implementation boundaries
 
-- [x] **Project Setup & Version Control**
-- [x] **Pine Script Engines (TradingView)**
-  - `MarketTimeEngine.pine` — New York session boundaries, days, weeks, months
-  - `DailyRangeEngine.pine` — Current/Previous Day High & Low (PDH/PDL) tracking and rendering
-  - `WeeklyRangeEngine.pine` — Current/Previous Week High & Low (PWH/PWL)
-  - `combinedModule.pine` — Unified Pine indicator
-- [x] **Python ICT Algorithmic Engine**
-  - **Domain 1 (Swings & Structure):** ICT 3-candle plateau rule, BOS, CHOCH, and MSS (Market Structure Shift)
-  - **Domain 2 (Order Flow & CISD):** Change in State of Delivery (CISD) run detection, Order Blocks anchored to run origins, 50% Mean Threshold invalidation, mitigation tracking
-  - **Domain 3 (Displacement Quality):** Isolated-displacement exception shifting reference lines on institutional impulse candles
-  - **Domain 4 (HTF PD Array Confluence):** Order Block validation against 4H dealing ranges and higher-timeframe Fair Value Gaps
-  - **Domain 5 (Liquidity Primitives):** MSS preconditions (prior liquidity sweep or HTF tap required), equal highs/lows clustering, structural stop loss calculations
-  - **SMT Divergence:** Intermarket correlation analysis (EURUSD vs GBPUSD, and both vs synthetic DXY)
-  - **Killzone & Session Filtering:** London Open (02:00-05:00 ET), New York Open (07:00-10:00 ET), London Close (10:00-12:00 ET), Silver Bullets AM/PM
-  - **Trade Planning:** Entry models (50% Mean Threshold or confirming candle open for rapid runs), structural SL, 4H liquidity draw TP, minimum 1:3 RR filter
-  - **Alert Delivery:** Telegram alerts with annotated M15 candlestick charts and step-by-step reasoning trails
+- The legacy scanner in `fractal_engine.py` is not the canonical Tier 0 detector. Its order-block/CISD observations are not an approved FVG 50% entry.
+- The legacy order-block stop and 4H swing-target route is quarantined. `trade_math.build_trade_plan` returns a non-executable result; `ict_engine.compute_structural_sl` raises `LegacyStopQuarantined`.
+- `kaito_baseline/` contains the causal, time-aware baseline research components. It does not imply that the complete production strategy is qualified or that performance has been demonstrated.
+- `kaito_execution/` contains a fail-closed demo gateway boundary. It is not a broker transport, does not calculate position size, and does not authorize live execution.
+- The MT5-native MCP route is the only approved Kaito project market-data direction. A complete in-repository MT5 reader or verified live history warehouse is not claimed here.
+- TwelveData and synthetic DXY references in legacy modules are historical implementation only, not approved project data sources. Do not use them as the Kaito market-data pipeline.
+- No live trading is authorized. A demo gateway boundary is not an order authorization.
 
----
+## Repository layout
 
-## File Structure
-
-| File | Purpose |
+| Path | Purpose |
 |---|---|
-| `main.py` | Entry point — single run or continuous polling loop (`--loop`) |
-| `fractal_engine.py` | Top-down orchestration (Monthly/Weekly context -> Daily bias -> 4H zone -> M15 entry) |
-| `ict_engine.py` | Core ICT primitives (Swings, FVGs, MSS preconditions, CISD, Order Blocks, Liquidity) |
-| `session_filter.py` | ICT Killzone and Session Time Filter in New York time (`America/New_York`) |
-| `smt.py` | SMT divergence logic (EURUSD vs GBPUSD vs DXY) |
-| `trade_math.py` | SL/TP/RR calculation and trade plan construction |
-| `data_fetch.py` | TwelveData API client & synthetic DXY formula |
-| `chart_render.py` | Annotated candlestick snapshot generation with `mplfinance` |
-| `telegram_alert.py` | Telegram photo and reasoning trail delivery |
-| `debug_*.py` | Standalone diagnostic tools for FVG, Market Structure, and CISD Orderflow |
-| `*.pine` | Original Pine Script modules for TradingView |
+| `kaito_baseline/` | Causal bars, clocks, coverage, pool and baseline pipeline components |
+| `kaito_execution/` | Fail-closed demo execution boundary |
+| `strategy/` | Canonical strategy specification and traceability |
+| `architecture/` | Research architecture, evidence inventory and case records |
+| `tests/` | Baseline, causal, execution and legacy-quarantine tests |
+| `*.pine` | Historical TradingView Pine Script modules |
+| Legacy root modules | Existing ICT/SMC scanner and alerting code; not Tier 0 authority |
 
----
+## Development
 
-## Setup & Usage
+Use an isolated Python environment and install the project dependencies from `requirements.txt`. The test suite uses `unittest`-compatible test cases and can be run from the repository root:
 
-### 1. Install Dependencies
-```bash
-pip install -r requirements.txt
+```powershell
+python -m unittest discover -s tests -p "test_*.py" -v
 ```
 
-### 2. Configure Credentials
-```bash
-cp config.example.json config.json
-```
-Edit `config.json` with your credentials:
-- `twelvedata_api_key`: TwelveData API key
-- `telegram_bot_token`: Telegram BotFather token
-- `telegram_chat_id`: Your personal/channel Telegram chat ID
+The repository boundary test expects a clean tracked Git working tree. Run the suite after committing or in a clean checkout to exercise that assertion.
 
-*(Note: `config.json` is gitignored to protect API keys)*
+## Research evidence location
 
-### 3. Run
-- **Single run:**
-  ```bash
-  python main.py
-  ```
-- **Continuous monitoring:**
-  ```bash
-  python main.py --loop
-  ```
-- **Diagnostics:**
-  ```bash
-  python debug_structure.py GBPUSD h4
-  python debug_orderflow.py EURUSD m15
-  ```
+Large source exports, original Discord chart attachments, OCR outputs and immutable pipeline runs are maintained separately in the local Kaito Research Workspace. They are intentionally not duplicated into this source repository. The tracked architecture inventory records their scope, provenance and current conclusions without importing raw private source archives.
 
----
+## Safety principle
 
-## Attribution
-
-Developed by Kelvin Baya (Liut-Frost)
-Co-Authored-By: Claude Code <noreply@anthropic.com>
+Fail closed when an approved rule, source, clock, identity or required evidence is unresolved. Do not infer a strategy rule from existing code, convert missing evidence into a negative label, or promote a research observation into an execution decision.

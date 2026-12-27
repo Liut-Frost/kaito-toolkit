@@ -74,5 +74,6 @@
   },
 
   "equal_tolerance_pips": 0.0005,
-  "sl_buffer_pips": 0.0004
+  "sl_buffer_pips": null,
+  "sl_buffer_pips_status": "legacy_non_authoritative_quarantined"
 }

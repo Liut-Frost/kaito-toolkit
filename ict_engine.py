@@ -637,31 +637,22 @@ def find_nearest_liquidity_level(df: pd.DataFrame, swings: list[Swing], current_
     return min(candidates, key=lambda p: abs(p - current_price))
 
 
-def compute_structural_sl(df: pd.DataFrame, swings: list[Swing], ob: OrderBlock,
-                          sweep: LiquiditySweep, buffer_pips: float = 0.0004) -> float:
-    """
-    For rapid CISD OBs using the alternate entry path (Domain 5):
-    The entry is at the confirming candle's open, and the SL cannot sit tightly
-    around the small OB candle itself. Instead, it must sit beyond the structural
-    liquidity sweep high/low that initiated the reversal leg, plus a small buffer.
+class LegacyStopQuarantined(RuntimeError):
+    """The legacy structural-stop helper is not an authorized stop."""
 
-    - Bullish trade: SL below the swept low
-    - Bearish trade: SL above the swept high
+
+def compute_structural_sl(df: pd.DataFrame, swings: list[Swing], ob: OrderBlock,
+                          sweep: LiquiditySweep, buffer_pips: float = 0.0) -> float:
+    """Quarantined. This function does not return a protective-stop price.
+
+    The previous body mixed the sweep print with the candle extreme and
+    any nearby swing, then applied a fixed price pad. That is not the
+    canonical sweep extreme, and it bypassed the execution gateway.
+    Rewriting it here would change the scanner's stop semantics, so the
+    route is closed.
     """
-    if ob.direction == "bullish":
-        # Find the lowest point of the sweep / reversal leg
-        sweep_low = min(df["low"].iloc[sweep.index], sweep.level_swept)
-        # Check if any swing low in the immediate vicinity is even lower
-        nearby_lows = [s.price for s in swings if s.kind == "low"
-                       and abs(s.index - sweep.index) <= 5]
-        lowest = min([sweep_low] + nearby_lows)
-        return lowest - buffer_pips
-    else:
-        sweep_high = max(df["high"].iloc[sweep.index], sweep.level_swept)
-        nearby_highs = [s.price for s in swings if s.kind == "high"
-                        and abs(s.index - sweep.index) <= 5]
-        highest = max([sweep_high] + nearby_highs)
-        return highest + buffer_pips
+    del df, swings, ob, sweep, buffer_pips
+    raise LegacyStopQuarantined("legacy_structural_sl_quarantined")
 
 
 def detect_liquidity_sweep(df: pd.DataFrame, level: float, direction: Direction,

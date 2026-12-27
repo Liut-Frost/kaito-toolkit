@@ -20,7 +20,7 @@ import pandas as pd
 
 import ict_engine as ict
 from smt import check_smt_divergence, SMTResult
-from trade_math import build_trade_plan, TradePlan
+from trade_math import TradePlan
 from session_filter import is_in_killzone
 
 Direction = Literal["bullish", "bearish"]
@@ -228,38 +228,20 @@ def fractal_descend(
     trail.append(f"M15: CISD-confirmed {order_block.direction.upper()} Order Block at {order_block.time} "
                  f"[{order_block.low:.5f} - {order_block.high:.5f}] (HTF context confirmed)")
 
-    # Entry price selection: alternate entry (CISD candle open) for rapid run, else OB midpoint
+    # The legacy OB midpoint and CISD open remain scanner observations.
+    # They are not a canonical FVG CE order, and no stop is authorized here.
     if order_block.alt_entry_price is not None:
         entry_price = order_block.alt_entry_price
         trail.append(f"Entry model: alternate limit @ {entry_price:.5f} (CISD confirming candle open, rapid run)")
-        # Structural SL beyond the liquidity sweep
-        custom_sl = ict.compute_structural_sl(m15_df, m15_swings, order_block, sweep)
     else:
         entry_price = order_block.mean_threshold
         trail.append(f"Entry model: standard limit @ 50% Mean Threshold {entry_price:.5f}")
-        custom_sl = None
 
-    trade_plan = build_trade_plan(order_block, entry_price, h4_df, h4_swings, min_rr=min_rr)
-
-    # Apply custom structural SL if this was an alternate entry path
-    if custom_sl is not None:
-        trade_plan.stop_loss = custom_sl
-        risk = abs(trade_plan.entry - trade_plan.stop_loss)
-        reward = abs(trade_plan.take_profit - trade_plan.entry) if trade_plan.take_profit else 0.0
-        trade_plan.rr = reward / risk if risk > 0 else 0.0
-        trade_plan.valid = trade_plan.rr >= min_rr
-        if not trade_plan.valid:
-            trade_plan.reason = f"RR {trade_plan.rr:.2f} below minimum {min_rr}"
-
-    trail.append(f"Trade plan: entry {trade_plan.entry:.5f}, SL {trade_plan.stop_loss:.5f}, "
-                 f"TP {trade_plan.take_profit if trade_plan.take_profit else 'N/A'}, RR {trade_plan.rr:.2f}")
-
-    if not trade_plan.valid:
-        trail.append(f"Filtered out: {trade_plan.reason}")
-        return SignalResult(symbol, False, trade_plan, trail, order_block, entry_price, sweep.time)
-
-    trail.append("All conditions met -- signal confirmed")
-    return SignalResult(symbol, True, trade_plan, trail, order_block, entry_price, sweep.time)
+    trail.append(
+        "Legacy trade plan quarantined: an order-block pad or a nearby swing is not "
+        "the canonical sweep-extreme stop. No executable plan is authorized."
+    )
+    return SignalResult(symbol, False, None, trail, order_block, entry_price, sweep.time)
 
 
 def run_model(symbol: str, other_symbol: str, dataset: dict, min_rr: float = 3.0,

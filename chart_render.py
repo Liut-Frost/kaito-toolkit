@@ -21,7 +21,13 @@ def render_signal_chart(symbol: str, m15_df: pd.DataFrame, signal: SignalResult,
         hlines["hlines"].extend([ob.high, ob.low])
         hlines["colors"].extend(["orange", "orange"])
 
-    if signal.trade_plan:
+    if (
+        signal.trade_plan
+        and signal.trade_plan.valid
+        and signal.valid
+        and signal.trade_plan.stop_loss is not None
+        and signal.trade_plan.take_profit is not None
+    ):
         tp_plan = signal.trade_plan
         hlines["hlines"].extend([tp_plan.entry, tp_plan.stop_loss, tp_plan.take_profit])
         hlines["colors"].extend(["blue", "red", "green"])

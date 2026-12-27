@@ -32,12 +32,16 @@ def send_telegram_message(bot_token: str, chat_id: str, text: str) -> dict:
 def format_alert_caption(symbol: str, signal: SignalResult) -> str:
     lines = [f"<b>{symbol} -- {'SIGNAL CONFIRMED' if signal.valid else 'Setup Update'}</b>", ""]
 
-    if signal.trade_plan:
+    if signal.trade_plan and signal.trade_plan.valid and signal.valid:
         tp = signal.trade_plan
         lines.append(f"Direction: <b>{tp.direction.upper()}</b>")
         lines.append(f"Entry: {tp.entry:.5f}")
-        lines.append(f"Stop Loss: {tp.stop_loss:.5f}")
-        lines.append(f"Take Profit: {tp.take_profit:.5f}" if tp.take_profit else "Take Profit: N/A")
+        if tp.stop_loss is None or tp.take_profit is None:
+            lines.append("Stop Loss: not authorized")
+            lines.append("Take Profit: not authorized")
+        else:
+            lines.append(f"Stop Loss: {tp.stop_loss:.5f}")
+            lines.append(f"Take Profit: {tp.take_profit:.5f}")
         lines.append(f"Risk:Reward: 1:{tp.rr:.2f}")
         lines.append("")
 

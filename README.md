@@ -48,3 +48,7 @@ Large source exports, original Discord chart attachments, OCR outputs and immuta
 ## Safety principle
 
 Fail closed when an approved rule, source, clock, identity or required evidence is unresolved. Do not infer a strategy rule from existing code, convert missing evidence into a negative label, or promote a research observation into an execution decision.
+
+## Research feature engine
+
+The conditionally accepted research-only causal OHLC / ICT-SMC / SMT feature engine is maintained in the kaito_research/features package. It is not a trading model, entry engine, or order engine. See the research integration note and independent acceptance audit under architecture/.

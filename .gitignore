@@ -38,3 +38,6 @@ logs/
 .DS_Store
 Thumbs.db
 forex-ict/docs/
+
+# Local broker investigation evidence and market-data payloads (keep off GitHub)
+kaito_research/investigations/
